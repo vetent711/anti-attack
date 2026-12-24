@@ -8,29 +8,25 @@ from collections import defaultdict, deque
 from threading import Thread
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from flask import Flask
 
 # ============================================================
-# VETENT JR V4.0 - AUTONOMOUS MULTI-SERVER SECURITY BOT
+# VETENT JR V4.2 - AUTONOMOUS MULTI-SERVER SECURITY BOT
 # discord.py 2.x
 # ============================================================
 
 # ---------- CONFIG ----------
-# Token sẽ được tự động lấy từ Environment Variables (DISCORD_TOKEN) trên Render.com
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DATABASE_PATH", "vetent_jr.sqlite3")
 
-# Put trusted bot-maintainer Discord IDs here, separated by commas.
-# Do NOT put ordinary moderators here.
 GLOBAL_WHITELIST_IDS = {
     int(x.strip())
     for x in os.getenv("GLOBAL_WHITELIST_IDS", "").split(",")
     if x.strip().isdigit()
 }
 
-# Anti-spam V3: configurable similarity threshold (50%-100%).
-# 0.50 is deliberately paired with a 3-message repetition requirement to reduce false positives.
 SPAM_MSG_LIMIT = int(os.getenv("SPAM_MSG_LIMIT", "5"))
 SPAM_TIME_WINDOW = float(os.getenv("SPAM_TIME_WINDOW", "4"))
 SPAM_SIMILARITY_THRESHOLD = min(1.0, max(0.50, float(os.getenv("SPAM_SIMILARITY_THRESHOLD", "0.50"))))
@@ -38,12 +34,9 @@ SIMILAR_SPAM_COUNT = int(os.getenv("SIMILAR_SPAM_COUNT", "3"))
 SIMILAR_SPAM_WINDOW = float(os.getenv("SIMILAR_SPAM_WINDOW", "8"))
 PURGE_LIMIT_PER_CHANNEL = int(os.getenv("PURGE_LIMIT_PER_CHANNEL", "500"))
 
-# Anti-raid: 5 joins in 10 seconds activates lockdown only.
-# New joiners are NOT banned, kicked, or quarantined because of raid mode.
 RAID_JOIN_LIMIT = 5
 RAID_TIME_WINDOW = 10.0
 
-# Audit log retry: Discord audit logs can arrive slightly late.
 AUDIT_RETRIES = 6
 AUDIT_RETRY_DELAY = 0.8
 
@@ -58,7 +51,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "VETENT JR V4.0 - Autonomous Security is running."
+    return "VETENT JR V4.2 - Autonomous Security is running."
 
 def run_web():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")))
@@ -85,7 +78,6 @@ CREATE TABLE IF NOT EXISTS lockdown_backup (
     PRIMARY KEY (guild_id, channel_id)
 )
 """)
-# Add the thread permission column when upgrading an older V2 database.
 columns = {
     row[1] for row in db.execute("PRAGMA table_info(lockdown_backup)").fetchall()
 }
@@ -132,7 +124,6 @@ intents.invites = True
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
-# In-memory short-window trackers. Persistent punishments are in SQLite.
 message_tracker = defaultdict(deque)
 bot_message_tracker = defaultdict(deque)
 join_tracker = defaultdict(deque)
@@ -149,34 +140,14 @@ def calculate_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 def is_protected_identity(guild: discord.Guild, user_id: int) -> bool:
-    # Discord does not allow a bot to ban the server owner.
     return user_id == guild.owner_id or user_id in GLOBAL_WHITELIST_IDS
 
-
-def bot_has_assigned_role(member: discord.Member) -> bool:
-    """Protect bot accounts with any role other than @everyone."""
-    return member.bot and len(member.roles) > 1
-
-
 async def is_protected_bot_target(guild: discord.Guild, user: discord.abc.User) -> bool:
-    # Fail safe if a bot's roles cannot be verified.
-    if not getattr(user, "bot", False):
-        return False
-    member = guild.get_member(user.id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user.id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return True
-    return bot_has_assigned_role(member)
+    # Chỉ bảo vệ chính con bot này và danh sách trắng toàn cục.
+    # Mọi bot lạ khác (kể cả có managed role) đều bị ban vĩnh viễn nếu spam/raid.
+    return user.id == getattr(bot.user, "id", None) or user.id in GLOBAL_WHITELIST_IDS
 
 def has_required_management_role(member: discord.Member, action: str) -> bool:
-    """
-    Check actual role permissions, not role names.
-    Channel deletion requires Manage Channels.
-    Role deletion requires Manage Roles.
-    Administrator role also qualifies.
-    """
     for role in member.roles:
         perms = role.permissions
         if perms.administrator:
@@ -192,7 +163,7 @@ async def notify_owner(guild: discord.Guild, user: discord.abc.User, reason: str
         owner = guild.owner or await bot.fetch_user(guild.owner_id)
         if owner:
             embed = discord.Embed(
-                title="VETENT JR V4.0 | SECURITY BAN",
+                title="VETENT JR V4.2 | SECURITY BAN",
                 description=(
                     f"**Đối tượng:** {user} (`{user.id}`)\n"
                     f"**Hình phạt:** BAN VĨNH VIỄN + BLACKLIST\n"
@@ -220,7 +191,6 @@ async def permanent_ban(
         return
 
     if await is_protected_bot_target(guild, user):
-        log.info("Protected bot (assigned role or unknown role status): %s (%s)", user, user.id)
         return
 
     lock_key = (guild.id, user.id)
@@ -229,13 +199,12 @@ async def permanent_ban(
     action_locks.add(lock_key)
 
     try:
-        # Save first, so a restart or API failure does not erase the punishment.
         add_blacklist(guild.id, user.id, reason)
 
         try:
             await guild.ban(
                 user,
-                reason=f"[VETENT JR V4.0 - PERMANENT] {reason}",
+                reason=f"[VETENT JR V4.2 - PERMANENT] {reason}",
                 delete_message_seconds=0
             )
             log.warning(
@@ -243,7 +212,6 @@ async def permanent_ban(
                 guild.name, user, user.id, reason
             )
         except discord.NotFound:
-            # The user may already have left; blacklist still prevents re-entry.
             log.info("User %s not found in guild %s; blacklist retained", user.id, guild.id)
         except discord.Forbidden:
             log.error(
@@ -258,7 +226,6 @@ async def permanent_ban(
         if spam_message_refs:
             asyncio.create_task(purge_exact_messages(guild, spam_message_refs))
         if spam_content:
-            # Also sweep recent history for the same offender's near-duplicate spam.
             asyncio.create_task(
                 purge_matching_spam_messages(guild, user.id, spam_content)
             )
@@ -267,7 +234,6 @@ async def permanent_ban(
         action_locks.discard(lock_key)
 
 async def purge_exact_messages(guild: discord.Guild, message_refs: list):
-    """Delete only the exact messages recorded in the offender's spam burst."""
     deleted = 0
     failed = 0
 
@@ -280,8 +246,9 @@ async def purge_exact_messages(guild: discord.Guild, message_refs: list):
                 continue
         try:
             message = await channel.fetch_message(message_id)
-            await message.delete()
-            deleted += 1
+            if not message.pinned:
+                await message.delete()
+                deleted += 1
         except discord.NotFound:
             continue
         except discord.Forbidden:
@@ -293,17 +260,11 @@ async def purge_exact_messages(guild: discord.Guild, message_refs: list):
 
     log.info("Spam cleanup in %s: deleted=%d failed=%d", guild.name, deleted, failed)
 
-
 async def purge_matching_spam_messages(
     guild: discord.Guild,
     offender_id: int,
     target_content: str
 ):
-    """
-    Delete recent messages authored ONLY by the identified offender whose
-    normalized text similarity to the spam sample meets the configured threshold.
-    Never delete another member's message just because it looks similar.
-    """
     if not target_content or len(target_content.strip()) < 3:
         return
 
@@ -319,7 +280,7 @@ async def purge_matching_spam_messages(
     for channel in channels:
         try:
             def is_offender_spam(message: discord.Message):
-                if message.author.id != offender_id:
+                if message.pinned or message.author.id != offender_id:
                     return False
                 candidate = message.content or ""
                 if not candidate.strip():
@@ -348,15 +309,10 @@ async def purge_matching_spam_messages(
 
 # ---------- SERVER DEFEND / LOCKDOWN ----------
 async def activate_defend(guild: discord.Guild, reason: str = "Manual /deffend"):
-    """
-    Deny @everyone permission to send messages and post in threads.
-    Existing per-channel values are backed up once and restored only by /undeffend.
-    """
     changed = 0
     failed = 0
     defend_active.add(guild.id)
 
-    # Include ordinary text, announcement, and forum channels.
     channels = []
     for channel in guild.channels:
         if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
@@ -366,7 +322,6 @@ async def activate_defend(guild: discord.Guild, reason: str = "Manual /deffend")
         try:
             overwrite = channel.overwrites_for(guild.default_role)
 
-            # Preserve the original values only on the first lockdown.
             existing = db.execute(
                 "SELECT 1 FROM lockdown_backup WHERE guild_id = ? AND channel_id = ?",
                 (guild.id, channel.id)
@@ -410,33 +365,24 @@ async def activate_defend(guild: discord.Guild, reason: str = "Manual /deffend")
     )
     return changed, failed
 
-
 # ---------- BLACKLIST ENFORCEMENT ----------
 @bot.event
 async def on_member_join(member: discord.Member):
     guild = member.guild
 
-    # Bots with assigned roles are explicitly protected, even if previously blacklisted.
-    if bot_has_assigned_role(member):
-        log.info("Role-bearing bot joined; automatic ban skipped: %s", member.id)
-        return
-
-    # Re-enforce persistent blacklist for other accounts.
     if is_blacklisted(guild.id, member.id):
         try:
             await member.ban(
-                reason="[VETENT JR V4.0] Blacklisted user attempted to rejoin",
+                reason="[VETENT JR V4.2] Blacklisted account attempted to rejoin",
                 delete_message_seconds=0
             )
-            log.warning("Re-banned blacklisted user %s in %s", member.id, guild.id)
+            log.warning("Re-banned blacklisted account %s in %s", member.id, guild.id)
         except discord.Forbidden:
-            log.error("Cannot re-ban blacklisted user in guild %s", guild.id)
+            log.error("Cannot re-ban blacklisted account in guild %s", guild.id)
         except discord.HTTPException:
             log.exception("Re-ban failed")
         return
 
-    # Detect a join burst. Detection never locks channels automatically.
-    # Server-wide lockdown is exclusively controlled by /deffend.
     now = time.time()
     arrivals = join_tracker[guild.id]
     arrivals.append((now, member.id))
@@ -453,52 +399,47 @@ async def on_member_join(member: discord.Member):
         if raid_key not in action_locks:
             action_locks.add(raid_key)
             try:
-                # Ban only role-less bots in the detected join burst.
                 for _, joined_user_id in list(arrivals):
                     joined_member = guild.get_member(joined_user_id)
                     if (
                         joined_member is not None
                         and joined_member.bot
-                        and not bot_has_assigned_role(joined_member)
+                        and joined_member.id != bot.user.id
                     ):
                         await permanent_ban(
                             guild,
                             joined_member,
-                            "ANTI-BOT-RAID: role-less bot joined during detected raid"
+                            "ANTI-BOT-RAID: bot joined during detected raid burst"
                         )
 
                 try:
                     owner = guild.owner or await bot.fetch_user(guild.owner_id)
                     if owner:
                         await owner.send(
-                            f"🛡️ **VETENT JR V4.0:** Phát hiện dấu hiệu RAID tại **{guild.name}**. "
-                            "Bot không tự khóa kênh. Quản trị viên có thể dùng `/deffend` "
-                            "nếu muốn khóa toàn bộ kênh chat. Người thật không bị ban/kick "
-                            "chỉ vì tham gia trong raid; bot có role được bảo vệ."
+                            f"🛡️ **VETENT JR V4.2:** Phát hiện dấu hiệu RAID tại **{guild.name}**. "
+                            "Bot không tự khóa kênh; các bot lạ tham gia trong đợt raid đã bị ban vĩnh viễn. "
+                            "Quản trị viên có thể dùng `/deffend` để khóa toàn bộ kênh chat."
                         )
                 except discord.HTTPException:
                     log.exception("Could not notify owner about raid detection")
             finally:
                 action_locks.discard(raid_key)
 
-    # While raid detection is active, ban only newly joined bots with no assigned role.
     if (
         member.bot
+        and member.id != bot.user.id
         and guild.id in raid_active
-        and not bot_has_assigned_role(member)
         and not is_blacklisted(guild.id, member.id)
     ):
         await permanent_ban(
             guild,
             member,
-            "ANTI-BOT-RAID: role-less bot joined during active raid detection"
+            "ANTI-BOT-RAID: bot joined during active raid detection"
         )
         return
 
 @bot.event
 async def on_member_unban(guild: discord.Guild, user: discord.User):
-    # If someone removes a ban, restore it unless the server owner explicitly
-    # removes the ID from the bot's blacklist using !unblacklist.
     if not is_blacklisted(guild.id, user.id):
         return
 
@@ -506,7 +447,7 @@ async def on_member_unban(guild: discord.Guild, user: discord.User):
     try:
         await guild.ban(
             user,
-            reason="[VETENT JR V4.0] Automatic re-ban: persistent blacklist",
+            reason="[VETENT JR V4.2] Automatic re-ban: persistent blacklist",
             delete_message_seconds=0
         )
         log.warning("Automatically re-banned %s in %s", user.id, guild.id)
@@ -562,7 +503,6 @@ async def inspect_destructive_action(
     try:
         member = guild.get_member(actor.id) or await guild.fetch_member(actor.id)
     except discord.NotFound:
-        # Actor left before inspection. Ban by User object and persist blacklist.
         await permanent_ban(
             guild, actor,
             f"Phá hoại trái phép: {action_name} (người thực hiện đã rời server)"
@@ -604,7 +544,7 @@ async def on_guild_role_delete(role: discord.Role):
         "role_delete"
     )
 
-# ---------- V4 AUTONOMOUS ANTI-SPAM / ANTI-BOT-SPAM ----------
+# ---------- V4.2 AUTONOMOUS ANTI-SPAM / ANTI-BOT-SPAM ----------
 @bot.event
 async def on_message(message: discord.Message):
     if message.guild is None or message.author.id == getattr(bot.user, "id", None):
@@ -614,14 +554,13 @@ async def on_message(message: discord.Message):
     author = message.author
     content = (message.content or "").strip()
 
-    # Do not moderate the server owner or explicitly trusted bot maintainers.
     if is_protected_identity(guild, author.id):
         if not author.bot:
             await bot.process_commands(message)
         return
 
-    # Do not treat ordinary Discord invite links as spam.
-    # Mass mentions are removed, but do not trigger a ban.
+    # Xóa ngay tin nhắn tag hàng loạt nhưng KHÔNG return sớm,
+    # để tiếp tục cộng dồn vào bộ đếm spam và ban vĩnh viễn bot/người vi phạm.
     is_mass_mention = message.mention_everyone or len(message.mentions) >= 5
     if is_mass_mention:
         try:
@@ -630,9 +569,7 @@ async def on_message(message: discord.Message):
             log.warning("Cannot delete mass-mention message %s", message.id)
         except discord.HTTPException:
             log.exception("Could not delete mass-mention message %s", message.id)
-        return
 
-    # Dangerous payloads: remove the message and ban the sender, including bot accounts.
     is_lag_text = bool(re.search(r"╳⃟{3,}", content)) or len(content) > 1200
     if is_lag_text:
         try:
@@ -646,14 +583,13 @@ async def on_message(message: discord.Message):
         )
         return
 
-    # Separate human and bot counters. Bots are no longer ignored:
-    # a bot that floods messages is banned and its similar spam is purged.
     tracker = bot_message_tracker if author.bot else message_tracker
     key = (guild.id, author.id)
     history = tracker[key]
     now = time.time()
 
-    history.append((now, content, message.id, message.channel.id))
+    tracked_text = content if content else "[EMBED_OR_ATTACHMENT]"
+    history.append((now, tracked_text, message.id, message.channel.id))
     while history and now - history[0][0] > max(SPAM_TIME_WINDOW, SIMILAR_SPAM_WINDOW):
         history.popleft()
 
@@ -662,20 +598,14 @@ async def on_message(message: discord.Message):
         if now - item[0] <= SIMILAR_SPAM_WINDOW and item[1]
     ]
 
-    # Similarity is measured against each recent message from this same account.
-    # Three similar messages are required even at the 50% sensitivity setting.
-    similar_refs = []
     similar_samples = []
     for item in recent:
-        if any(
+        if not any(
             calculate_similarity(item[1], sample) >= SPAM_SIMILARITY_THRESHOLD
             for sample in similar_samples
         ):
-            similar_refs.append((item[3], item[2]))
-        else:
             similar_samples.append(item[1])
 
-    # Count messages that match at least one representative sample.
     if similar_samples:
         largest_cluster = []
         for sample in similar_samples:
@@ -703,9 +633,9 @@ async def on_message(message: discord.Message):
             )
         ))
         sample = max(
-            (item[1] for item in (largest_cluster if similarity_trigger else rapid)),
+            (item[1] for item in (largest_cluster if similarity_trigger else rapid) if item[1] != "[EMBED_OR_ATTACHMENT]"),
             key=len,
-            default=content
+            default=""
         )
         history.clear()
 
@@ -716,6 +646,8 @@ async def on_message(message: discord.Message):
             f"ANTI-SPAM: {len(largest_cluster)} tin nhắn tương tự "
             f"(ngưỡng {SPAM_SIMILARITY_THRESHOLD:.0%})"
             if similarity_trigger else
+            f"ANTI-BOT-FLOOD: {len(rapid)} tin nhắn trong {SPAM_TIME_WINDOW:g} giây"
+            if author.bot else
             f"FLOOD: {len(rapid)} tin nhắn trong {SPAM_TIME_WINDOW:g} giây"
         )
 
@@ -723,12 +655,11 @@ async def on_message(message: discord.Message):
             guild,
             author,
             reason,
-            spam_content=sample,
+            spam_content=sample if sample else None,
             spam_message_refs=refs
         )
         return
 
-    # Only human users can invoke prefix commands.
     if not author.bot:
         await bot.process_commands(message)
 
@@ -758,14 +689,13 @@ async def on_invite_create(invite: discord.Invite):
             guild.id, actor.id
         )
 
-# ---------- MANUAL LOCKDOWN: SLASH COMMANDS ONLY ----------
-# ---------- SLASH COMMAND: /deffend ----------
+# ---------- MANUAL LOCKDOWN: SLASH COMMANDS ----------
 @bot.tree.command(
     name="deffend",
     description="Khóa các phòng chat để bảo vệ server khi bị RAID."
 )
-@discord.app_commands.guild_only()
-@discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def deffend(interaction: discord.Interaction):
     if interaction.guild is None:
         await interaction.response.send_message(
@@ -793,10 +723,7 @@ async def deffend(interaction: discord.Interaction):
         ephemeral=True
     )
 
-
-# ---------- RESTORE FUNCTION FOR /undeffend ----------
 async def restore_defend(guild: discord.Guild, reason: str = "Manual /undeffend"):
-    """Restore only the @everyone message permissions changed by VETENT JR."""
     rows = db.execute(
         """SELECT channel_id, send_messages, send_messages_in_threads
            FROM lockdown_backup WHERE guild_id = ?""",
@@ -810,7 +737,6 @@ async def restore_defend(guild: discord.Guild, reason: str = "Manual /undeffend"
     for channel_id, old_send, old_threads in rows:
         channel = guild.get_channel(channel_id)
         if channel is None:
-            # Keep a backup for channels that may temporarily be unavailable.
             continue
 
         try:
@@ -851,13 +777,12 @@ async def restore_defend(guild: discord.Guild, reason: str = "Manual /undeffend"
 
     return restored, failed
 
-
 @bot.tree.command(
     name="undeffend",
     description="Khôi phục quyền chat đã lưu trước khi dùng /deffend."
 )
-@discord.app_commands.guild_only()
-@discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def undeffend(interaction: discord.Interaction):
     if interaction.guild is None:
         await interaction.response.send_message(
@@ -888,18 +813,105 @@ async def undeffend(interaction: discord.Interaction):
         ephemeral=True
     )
 
+# ---------- SLASH COMMAND: /destroy (TÙY CHỌN MỤC QUÉT & BẢO VỆ TIN GHIM) ----------
+@bot.tree.command(
+    name="destroy",
+    description="Xóa tin nhắn trùng lặp giống nhau từ 70% trở lên theo kênh hoặc danh mục chọn sẵn."
+)
+@app_commands.describe(
+    target="Chọn kênh hoặc danh mục muốn quét (bỏ trống = quét toàn server, luôn bỏ qua tin đã ghim)"
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def destroy_cmd(
+    interaction: discord.Interaction,
+    target: discord.abc.GuildChannel = None
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Lệnh này chỉ dùng được trong server.",
+            ephemeral=True
+        )
+        return
+
+    if (
+        not isinstance(interaction.user, discord.Member)
+        or not interaction.user.guild_permissions.administrator
+    ):
+        await interaction.response.send_message(
+            "Bạn cần quyền Administrator để dùng lệnh này.",
+            ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    if isinstance(target, discord.CategoryChannel):
+        channels = [
+            c for c in target.channels
+            if isinstance(c, (discord.TextChannel, discord.ForumChannel))
+        ]
+        scope_text = f"danh mục **{target.name}**"
+    elif isinstance(target, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
+        channels = [target]
+        scope_text = f"kênh {target.mention}"
+    else:
+        channels = list(interaction.guild.text_channels)
+        channels.extend(
+            thread for thread in interaction.guild.threads
+            if thread not in channels
+        )
+        scope_text = "**toàn bộ server**"
+
+    deleted_total = 0
+    failed_channels = 0
+
+    for channel in channels:
+        try:
+            seen_samples = []
+            to_delete = []
+            async for msg in channel.history(limit=PURGE_LIMIT_PER_CHANNEL):
+                if msg.pinned:
+                    continue
+                txt = (msg.content or "").strip()
+                if len(txt) < 3:
+                    continue
+                if any(calculate_similarity(txt, sample) >= 0.70 for sample in seen_samples):
+                    to_delete.append(msg)
+                else:
+                    seen_samples.append(txt)
+
+            for i in range(0, len(to_delete), 100):
+                batch = to_delete[i:i + 100]
+                if len(batch) == 1:
+                    await batch[0].delete()
+                    deleted_total += 1
+                else:
+                    await channel.delete_messages(batch)
+                    deleted_total += len(batch)
+                await asyncio.sleep(0.3)
+        except (discord.Forbidden, discord.HTTPException):
+            failed_channels += 1
+            log.warning("Failed scanning/deleting duplicates in channel %s", channel.id)
+
+    await interaction.followup.send(
+        f"🧹 **DESTROY hoàn tất!** Đã xóa **{deleted_total}** tin nhắn trùng lặp (giống ≥70%) "
+        f"trong {scope_text} (luôn giữ nguyên tin đã ghim; {failed_channels} kênh bỏ qua do thiếu quyền).",
+        ephemeral=True
+    )
 
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
 @commands.guild_only()
 async def help(ctx: commands.Context):
     embed = discord.Embed(
-        title="🛡️ VETENT JR V4.0 - AUTONOMOUS SECURITY",
+        title="🛡️ VETENT JR V4.2 - AUTONOMOUS SECURITY",
         description="Autonomous Anti-Nuke | Similarity Anti-Spam 50%-100% | Anti-Bot Spam/Raid | Persistent Blacklist",
         color=discord.Color.blue()
     )
     embed.add_field(name="/deffend", value="Khóa phòng chat để phòng chống RAID (Admin)", inline=False)
     embed.add_field(name="/undeffend", value="Khôi phục quyền chat đã lưu trước /deffend (Admin)", inline=False)
+    embed.add_field(name="/destroy [target]", value="Xóa tin nhắn trùng lặp ≥70% theo kênh/danh mục chọn sẵn (Admin)", inline=False)
     embed.add_field(name="!unblacklist <ID>", value="Gỡ blacklist và ban (Chủ server)", inline=False)
     embed.add_field(name="!blacklist", value="Xem số ID đang bị blacklist", inline=False)
     await ctx.send(embed=embed)
@@ -956,17 +968,15 @@ async def on_ready():
         except discord.HTTPException:
             log.exception("Slash command sync failed")
 
-    log.info("VETENT JR V4.0 online as %s (%s)", bot.user, bot.user.id)
+    log.info("VETENT JR V4.2 online as %s (%s)", bot.user, bot.user.id)
     log.info("Connected to %d servers", len(bot.guilds))
     await bot.change_presence(
-        activity=discord.Game(name="VETENT JR V4.0 | Autonomous Security")
+        activity=discord.Game(name="VETENT JR V4.2 | Autonomous Security")
     )
 
-    # Restore Discord's current ban list into SQLite so existing bans persist.
     for guild in bot.guilds:
         try:
             async for entry in guild.bans(limit=None):
-                # Do not overwrite a known reason; add a baseline reason otherwise.
                 if not is_blacklisted(guild.id, entry.user.id):
                     add_blacklist(
                         guild.id,
