@@ -8,7 +8,6 @@ import logging
 import sqlite3
 from collections import defaultdict, deque
 from threading import Thread
-from typing import Literal
 
 import discord
 from discord import app_commands
@@ -78,9 +77,15 @@ PAC_ANNOUNCEMENT = (
 
 # Chỉ đúng cú pháp game mới được miễn bộ lọc tin nhắn giống nhau.
 GAME_COMMAND_RE = re.compile(
-    r"^pac\s+(cf(\s+(\d{1,9}|all))?(\s+(h|t))?|mine|streamer|level|top|help)$",
+    r"^pac\s+(?:"
+    r"cf\s+(?:\d{1,9}|all)(?:\s+(?:h|t|heads|tails))?"
+    r"|mine\s+(?:\d{1,9}|all)"
+    r"|streamer|level|top|help"
+    r"|give\s+<@!?\d+>\s+\d{1,12}"
+    r")$",
     re.IGNORECASE
 )
+PACCON_COMMAND_RE = re.compile(r"^paccon\s+<@!?\d+>\s+\d{1,12}$", re.IGNORECASE)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -857,10 +862,14 @@ async def on_message(message: discord.Message):
     if await scan_commands(message):
         return
 
-    # Lệnh game của bot không tính là spam hay raid.
-    if not author.bot and GAME_COMMAND_RE.match(content):
-        await handle_game(message)
-        return
+    # Lệnh PAC dạng chat không cần dấu /; bỏ qua bộ đếm anti-spam.
+    if not author.bot and (
+        GAME_COMMAND_RE.match(content)
+        or PACCON_COMMAND_RE.match(content)
+        or content.lower().startswith("paccon ")
+    ):
+        if await handle_pac_chat_command(message):
+            return
 
     if is_protected_identity(guild, author.id):
         if not author.bot:
@@ -1249,360 +1258,152 @@ async def pac_error(interaction: discord.Interaction, error: app_commands.AppCom
     else:
         log.exception("/pac failed", exc_info=error)
 
-# ---------- /paccon ----------
-PACCON_AMOUNT = 5000
-
-@bot.tree.command(name="paccon", description="Cộng 5000 pacpacpac (Admin).")
-@app_commands.describe(member="Người nhận (bỏ trống = chính bạn)")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-async def paccon_cmd(interaction: discord.Interaction, member: discord.Member = None):
-    if (
-        not isinstance(interaction.user, discord.Member)
-        or not interaction.user.guild_permissions.administrator
-    ):
-        await interaction.response.send_message(
-            "Bạn cần quyền Administrator để dùng lệnh này.", ephemeral=True
-        )
-        return
-
-    target = member or interaction.user
-    if target.bot:
-        await interaction.response.send_message(
-            "Không thể cộng tiền cho bot.", ephemeral=True
-        )
-        return
-
-    balance = get_profile(interaction.guild.id, target.id)["balance"] + PACCON_AMOUNT
-    update_profile(interaction.guild.id, target.id, balance=balance)
-    log.info("/paccon: %s gave %d to %s", interaction.user.id, PACCON_AMOUNT, target.id)
-    await interaction.response.send_message(
-        f"💰 Đã cộng **{PACCON_AMOUNT:,} {CURRENCY}** cho {target.mention}. "
-        f"Số dư: {balance:,}.",
-        ephemeral=True
+# ---------- PACCON / PAC GAMES: CHAT COMMANDS ----------
+async def handle_paccon_message(message: discord.Message):
+    match = re.fullmatch(r"paccon\s+<@!?(\d+)>\s+(\d{1,12})", message.content.strip(), re.IGNORECASE)
+    if not match:
+        return False
+    if not isinstance(message.author, discord.Member) or not message.author.guild_permissions.administrator:
+        await message.reply("❌ Chỉ Administrator mới được dùng `paccon`.", mention_author=False)
+        return True
+    target_id, amount = int(match.group(1)), int(match.group(2))
+    target = message.guild.get_member(target_id)
+    if target is None:
+        try:
+            target = await message.guild.fetch_member(target_id)
+        except (discord.NotFound, discord.HTTPException):
+            await message.reply("❌ Không tìm thấy người nhận trong server.", mention_author=False)
+            return True
+    if target.bot or amount <= 0:
+        await message.reply("❌ Người nhận không hợp lệ hoặc số tiền phải lớn hơn 0.", mention_author=False)
+        return True
+    profile = get_profile(message.guild.id, target.id)
+    new_balance = profile["balance"] + amount
+    update_profile(message.guild.id, target.id, balance=new_balance)
+    await message.reply(
+        f"💰 Đã cộng **{amount:,} {CURRENCY}** cho {target.mention}. Số dư: **{new_balance:,}**.",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
     )
-
-# ---------- MINI GAME DẠNG SLASH ----------
-active_mine_games = {}
-
-def mine_multiplier(safe_picks: int) -> float:
-    """Hệ số có house edge; ô an toàn đầu tiên trả 1.40x như ảnh mẫu."""
-    probability = 1.0
-    for i in range(safe_picks):
-        probability *= (6 - i) / (9 - i)
-    return 0.9333333333333333 / probability
+    return True
 
 
-class MinesGameView(discord.ui.View):
-    def __init__(self, guild_id: int, user_id: int, bet: int, mines: set[int]):
-        super().__init__(timeout=180)
-        self.guild_id = guild_id
-        self.user_id = user_id
-        self.bet = bet
-        self.mines = mines
-        self.revealed = set()
-        self.safe_picks = 0
-        self.finished = False
-        self.message = None
-        self._build_buttons()
-
-    def _build_buttons(self):
-        for index in range(9):
-            button = discord.ui.Button(
-                label="?",
-                style=discord.ButtonStyle.secondary,
-                row=index // 3,
-                custom_id=f"pacmine:{self.user_id}:{index}"
-            )
-            button.callback = self._make_pick_callback(index)
-            self.add_item(button)
-
-        self.cash_button = discord.ui.Button(
-            label="💵 Pac Out",
-            style=discord.ButtonStyle.success,
-            row=3,
-            disabled=True,
-            custom_id=f"pacmine:{self.user_id}:cash"
-        )
-        self.cash_button.callback = self.cash_out
-        self.add_item(self.cash_button)
-
-    def _make_pick_callback(self, index: int):
-        async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.user_id:
-                await interaction.response.send_message(
-                    "❌ Đây không phải ván Mines của bạn.", ephemeral=True
-                )
-                return
-            if self.finished or index in self.revealed:
-                await interaction.response.send_message(
-                    "Ô này đã được chọn rồi.", ephemeral=True
-                )
-                return
-
-            self.revealed.add(index)
-            button = next(
-                item for item in self.children
-                if isinstance(item, discord.ui.Button)
-                and item.custom_id == f"pacmine:{self.user_id}:{index}"
-            )
-
-            if index in self.mines:
-                button.label = "💣"
-                button.style = discord.ButtonStyle.danger
-                self.finished = True
-                self._reveal_board()
-                for item in self.children:
-                    item.disabled = True
-                active_mine_games.pop((self.guild_id, self.user_id), None)
-                balance = get_profile(self.guild_id, self.user_id)["balance"]
-                embed = discord.Embed(
-                    title="💥 BOOM! Bạn đã trúng mìn",
-                    description=(
-                        f"Bạn thua **{self.bet:,} {CURRENCY}**.\n"
-                        f"Số dư còn lại: **{balance:,} {CURRENCY}**."
-                    ),
-                    color=discord.Color.red()
-                )
-                await interaction.response.edit_message(embed=embed, view=self)
-                self.stop()
-                return
-
-            self.safe_picks += 1
-            button.label = "💎"
-            button.style = discord.ButtonStyle.success
-            multiplier = mine_multiplier(self.safe_picks)
-            payout = int(self.bet * multiplier)
-            self.cash_button.label = f"💵 Pac Out {payout:,}"
-            self.cash_button.disabled = False
-
-            if self.safe_picks >= 6:
-                await self._settle(payout)
-                for item in self.children:
-                    item.disabled = True
-                active_mine_games.pop((self.guild_id, self.user_id), None)
-                embed = self._result_embed(
-                    f"🏆 Bạn đã mở hết 6 ô an toàn và nhận **{payout:,} {CURRENCY}**!"
-                )
-                await interaction.response.edit_message(embed=embed, view=self)
-                self.stop()
-                return
-
-            embed = self._game_embed()
-            await interaction.response.edit_message(embed=embed, view=self)
-
-        return callback
-
-    def _game_embed(self):
-        multiplier = mine_multiplier(self.safe_picks) if self.safe_picks else 0
-        cashout = int(self.bet * multiplier) if self.safe_picks else 0
-        next_multiplier = mine_multiplier(self.safe_picks + 1)
-        next_payout = int(self.bet * next_multiplier)
-        return discord.Embed(
-            title="💣 Mines",
-            description=(
-                f"**Bet:** `{self.bet:,}`\n"
-                f"**Mines:** `3`\n"
-                f"**Pac Out:** `{cashout:,}` (`{multiplier:.2f}x`)\n"
-                f"**Next:** `{next_payout:,}` (`{next_multiplier:.2f}x`)\n\n"
-                f"Chọn ô để tìm đá quý. Trúng mìn là mất tiền cược."
-            ),
-            color=discord.Color.blurple()
-        )
-
-    def _result_embed(self, message: str):
-        balance = get_profile(self.guild_id, self.user_id)["balance"]
-        return discord.Embed(
-            title="💣 Mines — Kết quả",
-            description=f"{message}\nSố dư: **{balance:,} {CURRENCY}**.",
-            color=discord.Color.green()
-        )
-
-    def _reveal_board(self):
-        for item in self.children:
-            if not isinstance(item, discord.ui.Button):
-                continue
-            if item.custom_id == f"pacmine:{self.user_id}:cash":
-                continue
-            index = int(item.custom_id.rsplit(":", 1)[1])
-            if index in self.mines:
-                item.label = "💣"
-                item.style = discord.ButtonStyle.danger
-            elif index not in self.revealed:
-                item.label = "💎"
-                item.style = discord.ButtonStyle.success
-
-    async def _settle(self, payout: int):
-        self.finished = True
-        profile = get_profile(self.guild_id, self.user_id)
-        update_profile(
-            self.guild_id, self.user_id,
-            balance=profile["balance"] + payout
-        )
-
-    async def cash_out(self, interaction: discord.Interaction):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "❌ Đây không phải ván Mines của bạn.", ephemeral=True
-            )
-            return
-        if self.finished:
-            await interaction.response.send_message("Ván này đã kết thúc.", ephemeral=True)
-            return
-        if self.safe_picks == 0:
-            await interaction.response.send_message(
-                "Bạn cần mở ít nhất 1 ô an toàn trước khi Pac Out.", ephemeral=True
-            )
-            return
-
-        payout = int(self.bet * mine_multiplier(self.safe_picks))
-        await self._settle(payout)
-        active_mine_games.pop((self.guild_id, self.user_id), None)
-        self._reveal_board()
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(
-            embed=self._result_embed(
-                f"💰 Bạn đã Pac Out và nhận **{payout:,} {CURRENCY}** "
-                f"(`{mine_multiplier(self.safe_picks):.2f}x`)."
-            ),
-            view=self
-        )
-        self.stop()
-
-    async def on_timeout(self):
-        if self.finished:
-            return
-        # Tự chốt ván khi hết giờ: chưa mở ô nào thì hoàn cược,
-        # đã mở ô an toàn thì nhận đúng giá trị Pac Out hiện tại.
-        multiplier = mine_multiplier(self.safe_picks) if self.safe_picks else 1.0
-        payout = int(self.bet * multiplier)
-        await self._settle(payout)
-        active_mine_games.pop((self.guild_id, self.user_id), None)
-        self._reveal_board()
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(
-                    embed=self._result_embed(
-                        f"⌛ Hết thời gian. Tự động Pac Out: **{payout:,} {CURRENCY}**."
-                    ),
-                    view=self
-                )
-            except discord.HTTPException:
-                pass
-
-
-@bot.tree.command(name="paccf", description="Tung đồng xu cược pacpacpac.")
-@app_commands.describe(amount="Số tiền cược hoặc all", side="heads = ngửa, tails = sấp")
-@app_commands.guild_only()
-async def paccf_cmd(
-    interaction: discord.Interaction,
-    amount: str,
-    side: Literal["heads", "tails"] = "heads"
-):
-    profile = get_profile(interaction.guild.id, interaction.user.id)
+async def handle_coinflip_message(message: discord.Message, amount_text: str, side_text: str):
+    profile = get_profile(message.guild.id, message.author.id)
     balance = profile["balance"]
-    amount_text = amount.strip().lower()
-    if amount_text == "all":
-        bet = min(balance, CF_MAX_BET)
-    elif amount_text.isdigit():
-        bet = int(amount_text)
-    else:
-        await interaction.response.send_message(
-            "❌ Số tiền cược phải là số nguyên hoặc `all`.", ephemeral=True
-        )
-        return
-
+    bet = min(balance, CF_MAX_BET) if amount_text.lower() == "all" else int(amount_text)
     if bet <= 0 or bet > balance:
-        await interaction.response.send_message(
-            f"❌ Không đủ tiền. Số dư: {balance:,} {CURRENCY}.", ephemeral=True
-        )
+        await message.reply(f"❌ Không đủ tiền. Số dư: **{balance:,} {CURRENCY}**.", mention_author=False)
         return
     if bet > CF_MAX_BET:
-        await interaction.response.send_message(
-            f"❌ Cược tối đa {CF_MAX_BET:,} {CURRENCY}.", ephemeral=True
-        )
+        await message.reply(f"❌ Cược tối đa **{CF_MAX_BET:,} {CURRENCY}**.", mention_author=False)
         return
-
     wait = CF_COOLDOWN - (time.time() - profile["last_cf"])
     if wait > 0:
-        await interaction.response.send_message(
-            f"⏳ Chờ {int(wait) + 1} giây nữa.", ephemeral=True
-        )
+        await message.reply(f"⏳ Chờ {int(wait) + 1} giây nữa.", mention_author=False)
         return
-
+    side = {"h": "heads", "t": "tails"}.get(side_text.lower(), side_text.lower())
     result = random.choice(("heads", "tails"))
     won = result == side
     new_balance = balance + bet if won else balance - bet
-    update_profile(
-        interaction.guild.id, interaction.user.id,
-        balance=new_balance, last_cf=time.time()
-    )
-    result_text = "Heads 🪙" if result == "heads" else "Tails 🪙"
-    choice_text = "Heads" if side == "heads" else "Tails"
+    update_profile(message.guild.id, message.author.id, balance=new_balance, last_cf=time.time())
     embed = discord.Embed(
-        title="🪙 Coin Flip",
         description=(
-            f"**{interaction.user.display_name}** cược **{bet:,} {CURRENCY}** "
-            f"và chọn **{choice_text}**.\n\n"
-            f"Đồng xu đang xoay... {result_text}\n"
-            f"{'🎉 Bạn thắng +' + format(bet, ',') if won else '💸 Bạn thua ' + format(bet, ',')} "
-            f"{CURRENCY}.\n"
+            f"**{message.author.display_name}** cược **{bet:,} {CURRENCY}** và chọn **{side.title()}**.\n\n"
+            f"Đồng xu đang xoay... 🪙 **{result.title()}**\n"
+            f"{'🎉 Bạn thắng +' if won else '💸 Bạn thua '}{bet:,} {CURRENCY}!\n"
             f"**Số dư:** {new_balance:,} {CURRENCY}"
         ),
         color=discord.Color.green() if won else discord.Color.red()
     )
-    await interaction.response.send_message(embed=embed)
+    await message.reply(embed=embed, mention_author=False)
 
 
-@bot.tree.command(name="pacmine", description="Chơi Mines 3x3 với 3 quả mìn.")
-@app_commands.describe(amount="Số tiền cược")
-@app_commands.guild_only()
-async def pacmine_cmd(interaction: discord.Interaction, amount: app_commands.Range[int, 1, CF_MAX_BET]):
-    guild_id = interaction.guild.id
-    user_id = interaction.user.id
+async def start_mines_from_message(message: discord.Message, amount_text: str):
+    guild_id, user_id = message.guild.id, message.author.id
     key = (guild_id, user_id)
     if key in active_mine_games:
-        await interaction.response.send_message(
-            "⏳ Bạn đang có một ván Mines chưa kết thúc.", ephemeral=True
-        )
+        await message.reply("⏳ Bạn đang có một ván Mines chưa kết thúc.", mention_author=False)
         return
-
     profile = get_profile(guild_id, user_id)
     balance = profile["balance"]
-    if amount > balance:
-        await interaction.response.send_message(
-            f"❌ Không đủ tiền. Số dư: {balance:,} {CURRENCY}.", ephemeral=True
-        )
+    amount = min(balance, CF_MAX_BET) if amount_text.lower() == "all" else int(amount_text)
+    if amount <= 0 or amount > balance:
+        await message.reply(f"❌ Không đủ tiền. Số dư: **{balance:,} {CURRENCY}**.", mention_author=False)
         return
-
+    if amount > CF_MAX_BET:
+        await message.reply(f"❌ Cược tối đa **{CF_MAX_BET:,} {CURRENCY}**.", mention_author=False)
+        return
     wait = MINE_COOLDOWN - (time.time() - profile["last_mine"])
     if wait > 0:
-        await interaction.response.send_message(
-            f"⏳ Chờ {int(wait) + 1} giây nữa mới chơi tiếp được.", ephemeral=True
-        )
+        await message.reply(f"⏳ Chờ {int(wait) + 1} giây nữa mới chơi tiếp được.", mention_author=False)
         return
-
-    update_profile(
-        guild_id, user_id,
-        balance=balance - amount, last_mine=time.time()
-    )
+    update_profile(guild_id, user_id, balance=balance - amount, last_mine=time.time())
     view = MinesGameView(guild_id, user_id, amount, set(random.sample(range(9), 3)))
     active_mine_games[key] = view
-    await interaction.response.send_message(embed=view._game_embed(), view=view)
-    view.message = await interaction.original_response()
+    view.message = await message.reply(embed=view._game_embed(), view=view, mention_author=False)
 
 
-@bot.tree.command(name="pacstreamer", description="Xem số dư pacpacpac.")
+async def handle_pac_chat_command(message: discord.Message):
+    content = message.content.strip()
+    lower = content.lower()
+
+    if lower.startswith("paccon "):
+        return await handle_paccon_message(message)
+
+    give = re.fullmatch(r"pac\s+give\s+<@!?(\d+)>\s+(\d{1,12})", content, re.IGNORECASE)
+    if give:
+        target_id, amount = int(give.group(1)), int(give.group(2))
+        target = message.guild.get_member(target_id)
+        if target is None:
+            try:
+                target = await message.guild.fetch_member(target_id)
+            except (discord.NotFound, discord.HTTPException):
+                await message.reply("❌ Không tìm thấy người nhận trong server.", mention_author=False)
+                return True
+        if target.bot or target.id == message.author.id or amount <= 0:
+            await message.reply("❌ Người nhận không hợp lệ hoặc số tiền phải lớn hơn 0.", mention_author=False)
+            return True
+        sender_profile = get_profile(message.guild.id, message.author.id)
+        target_profile = get_profile(message.guild.id, target.id)
+        if sender_profile["balance"] < amount:
+            await message.reply(f"❌ Bạn không đủ {CURRENCY}. Số dư: **{sender_profile['balance']:,}**.", mention_author=False)
+            return True
+        update_profile(message.guild.id, message.author.id, balance=sender_profile["balance"] - amount)
+        update_profile(message.guild.id, target.id, balance=target_profile["balance"] + amount)
+        await message.reply(
+            f"💸 {message.author.mention} đã chuyển **{amount:,} {CURRENCY}** cho {target.mention}.",
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+        return True
+
+    if lower in ("pac streamer", "pac level", "pac top", "pac help"):
+        await handle_game(message)
+        return True
+
+    cf = re.fullmatch(r"pac\s+cf\s+(\d{1,9}|all)(?:\s+(heads|tails|h|t))?", content, re.IGNORECASE)
+    if cf:
+        await handle_coinflip_message(message, cf.group(1), cf.group(2) or "heads")
+        return True
+
+    mine = re.fullmatch(r"pac\s+mine\s+(\d{1,9}|all)", content, re.IGNORECASE)
+    if mine:
+        await start_mines_from_message(message, mine.group(1))
+        return True
+    return False
+
+
+@bot.tree.command(name="level", description="Xem level, XP và số dư pacpacpac hiện tại.")
 @app_commands.guild_only()
-async def pacstreamer_cmd(interaction: discord.Interaction):
-    balance = get_profile(interaction.guild.id, interaction.user.id)["balance"]
+async def level_slash_cmd(interaction: discord.Interaction):
+    profile = get_profile(interaction.guild.id, interaction.user.id)
     await interaction.response.send_message(
-        f"💰 Bạn đang có **{balance:,} {CURRENCY}**.",
-        allowed_mentions=discord.AllowedMentions.none()
+        f"⭐ **Level {profile['level']}** | XP **{profile['xp']}/{xp_needed(profile['level'])}** | "
+        f"💰 **{profile['balance']:,} {CURRENCY}**",
+        ephemeral=True
     )
+
 
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
@@ -1617,9 +1418,12 @@ async def help(ctx: commands.Context):
     embed.add_field(name="/undeffend", value="Khôi phục quyền chat đã lưu trước /deffend (Admin)", inline=False)
     embed.add_field(name="/destroy [target]", value="Xóa tin nhắn trùng lặp ≥70% theo kênh/danh mục chọn sẵn (Admin)", inline=False)
     embed.add_field(name="/pac", value="Gửi thông báo role, tag @everyone (Admin)", inline=False)
-    embed.add_field(name="/paccon [member]", value=f"Cộng 5000 {CURRENCY} (Admin)", inline=False)
-    embed.add_field(name="/paccf, /pacmine, /pacstreamer", value="Coin Flip, Mines 3×3 và xem số dư (mọi người)", inline=False)
-    embed.add_field(name="pac help", value=f"Mini game và level, tiền ảo {CURRENCY}", inline=False)
+    embed.add_field(name="paccon @member <số tiền>", value=f"Cộng tiền {CURRENCY} (Admin)", inline=False)
+    embed.add_field(name="pac cf <số tiền>", value="Tung đồng xu (Heads mặc định)", inline=False)
+    embed.add_field(name="pac mine <số tiền>", value="Chơi Mines 3×3 với 3 quả mìn và nút Pac Out", inline=False)
+    embed.add_field(name="pac streamer", value="Xem số dư", inline=False)
+    embed.add_field(name="pac give @member <số tiền>", value="Chuyển tiền cho người khác", inline=False)
+    embed.add_field(name="/level", value="Xem level và XP hiện tại", inline=False)
     embed.add_field(name="!unblacklist <ID>", value="Gỡ blacklist và ban (Chủ server)", inline=False)
     embed.add_field(name="!blacklist", value="Xem số ID đang bị blacklist", inline=False)
     await ctx.send(embed=embed)
