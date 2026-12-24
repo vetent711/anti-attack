@@ -8,6 +8,7 @@ import logging
 import sqlite3
 from collections import defaultdict, deque
 from threading import Thread
+from typing import Literal
 
 import discord
 from discord import app_commands
@@ -819,7 +820,12 @@ async def handle_game(message: discord.Message):
             allowed_mentions=discord.AllowedMentions.none()
         )
     except discord.HTTPException:
-        log.warning("Cannot reply to game command in channel %s", message.channel.id)
+        try:
+            await message.channel.send(
+                reply, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            log.warning("Cannot reply to game command in channel %s", message.channel.id)
 
 async def reward_chat(message: discord.Message):
     result = add_xp(message.guild.id, message.author.id, time.time())
@@ -1276,6 +1282,38 @@ async def paccon_cmd(interaction: discord.Interaction, member: discord.Member = 
         ephemeral=True
     )
 
+# ---------- MINI GAME DẠNG SLASH (dùng chung logic với lệnh gõ chữ) ----------
+async def send_game(interaction: discord.Interaction, command: str):
+    if not GAME_COMMAND_RE.match(command):
+        await interaction.response.send_message(
+            "❌ Số tiền phải là số nguyên hoặc `all`.", ephemeral=True
+        )
+        return
+    reply = play_game(interaction.guild.id, interaction.user.id, command, time.time())
+    await interaction.response.send_message(
+        reply, allowed_mentions=discord.AllowedMentions.none()
+    )
+
+@bot.tree.command(name="pac_cf", description="Tung đồng xu cược pacpacpac.")
+@app_commands.describe(amount="Số tiền cược hoặc all", side="h = ngửa, t = sấp")
+@app_commands.guild_only()
+async def pac_cf_cmd(
+    interaction: discord.Interaction,
+    amount: str,
+    side: Literal["h", "t"] = "h"
+):
+    await send_game(interaction, f"pac cf {amount.strip().lower()} {side}")
+
+@bot.tree.command(name="pac_mine", description="Đào pacpacpac.")
+@app_commands.guild_only()
+async def pac_mine_cmd(interaction: discord.Interaction):
+    await send_game(interaction, "pac mine")
+
+@bot.tree.command(name="pac_streamer", description="Xem số dư pacpacpac.")
+@app_commands.guild_only()
+async def pac_streamer_cmd(interaction: discord.Interaction):
+    await send_game(interaction, "pac streamer")
+
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
 @commands.guild_only()
@@ -1290,6 +1328,7 @@ async def help(ctx: commands.Context):
     embed.add_field(name="/destroy [target]", value="Xóa tin nhắn trùng lặp ≥70% theo kênh/danh mục chọn sẵn (Admin)", inline=False)
     embed.add_field(name="/pac", value="Gửi thông báo role, tag @everyone (Admin)", inline=False)
     embed.add_field(name="/paccon [member]", value=f"Cộng 5000 {CURRENCY} (Admin)", inline=False)
+    embed.add_field(name="/pac_cf, /pac_mine, /pac_streamer", value="Mini game dạng slash (mọi người)", inline=False)
     embed.add_field(name="pac help", value=f"Mini game và level, tiền ảo {CURRENCY}", inline=False)
     embed.add_field(name="!unblacklist <ID>", value="Gỡ blacklist và ban (Chủ server)", inline=False)
     embed.add_field(name="!blacklist", value="Xem số ID đang bị blacklist", inline=False)
