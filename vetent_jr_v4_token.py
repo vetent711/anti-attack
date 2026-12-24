@@ -1,6 +1,8 @@
 import os
 import re
 import time
+import random
+import datetime
 import asyncio
 import logging
 import sqlite3
@@ -29,7 +31,7 @@ GLOBAL_WHITELIST_IDS = {
 
 SPAM_MSG_LIMIT = int(os.getenv("SPAM_MSG_LIMIT", "5"))
 SPAM_TIME_WINDOW = float(os.getenv("SPAM_TIME_WINDOW", "4"))
-SPAM_SIMILARITY_THRESHOLD = min(1.0, max(0.50, float(os.getenv("SPAM_SIMILARITY_THRESHOLD", "0.50"))))
+SPAM_SIMILARITY_THRESHOLD = min(1.0, max(0.50, float(os.getenv("SPAM_SIMILARITY_THRESHOLD", "0.80"))))
 SIMILAR_SPAM_COUNT = int(os.getenv("SIMILAR_SPAM_COUNT", "3"))
 SIMILAR_SPAM_WINDOW = float(os.getenv("SIMILAR_SPAM_WINDOW", "8"))
 PURGE_LIMIT_PER_CHANNEL = int(os.getenv("PURGE_LIMIT_PER_CHANNEL", "500"))
@@ -39,6 +41,45 @@ RAID_TIME_WINDOW = 10.0
 
 AUDIT_RETRIES = 6
 AUDIT_RETRY_DELAY = 0.8
+
+# ---------- QUÉT LỆNH RAID / SPAM ----------
+# Lệnh của bot khác (hoặc lệnh gõ tay dạng !nuke, ?spam...) có 1 trong các từ này sẽ bị ban.
+BLOCKED_COMMAND_WORDS = {
+    w.strip().lower()
+    for w in os.getenv(
+        "BLOCKED_COMMAND_WORDS",
+        "raid,spam,nuke,nuka,spamraid,raidspam,massraid,massping,massdm,dmall,massban,masskick,flood"
+    ).split(",")
+    if w.strip()
+}
+# Lệnh chứa các từ này là lệnh phòng chống, KHÔNG ban (ví dụ /antiraid, /spam filter).
+SAFE_COMMAND_WORDS = {
+    "anti", "antiraid", "antispam", "antinuke", "automod", "filter", "protect", "protection",
+    "config", "settings", "setup", "off", "disable", "stop", "report", "check", "status"
+}
+
+TEXT_COMMAND_TIMEOUT = datetime.timedelta(hours=24)
+GAME_REPLY_INTERVAL = 2.0   # giây; gửi lệnh game nhanh hơn thì bot im lặng
+
+# ---------- TIỀN ẢO / LEVEL / MINI GAME ----------
+CURRENCY = "pacpacpac"
+XP_COOLDOWN = 60          # giây giữa 2 lần nhận XP
+MINE_COOLDOWN = 60        # giây giữa 2 lần pac mine
+CF_COOLDOWN = 5           # giây giữa 2 lần pac cf
+CF_MAX_BET = 100_000
+LEVEL_REWARD = 500        # thưởng = level mới x LEVEL_REWARD
+
+PAC_ANNOUNCEMENT = (
+    "YÊU BỐ ĐƯỜNG QUANG CƯỜNG - ROLE SERVER SẼ KHÔNG CHO TỰ TIỆN , "
+    "THAM GIA EVENT HÀNG TUẦN THÌ SẼ CÓ ROLE , HOẶC ĐĂNG KÍ VÀ THEO DÕI KÊNH "
+    "XUANPAC - CƯƠNG QUÀNG THÌ SẼ CÓ ROLE @everyone"
+)
+
+# Chỉ đúng cú pháp game mới được miễn bộ lọc tin nhắn giống nhau.
+GAME_COMMAND_RE = re.compile(
+    r"^pac\s+(cf(\s+(\d{1,9}|all))?(\s+(h|t))?|mine|streamer|level|top|help)$",
+    re.IGNORECASE
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -85,7 +126,144 @@ if "send_messages_in_threads" not in columns:
     db.execute(
         "ALTER TABLE lockdown_backup ADD COLUMN send_messages_in_threads INTEGER"
     )
+db.execute("""
+CREATE TABLE IF NOT EXISTS economy (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0,
+    xp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 0,
+    last_xp REAL NOT NULL DEFAULT 0,
+    last_mine REAL NOT NULL DEFAULT 0,
+    last_cf REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id)
+)
+""")
 db.commit()
+
+def get_profile(guild_id: int, user_id: int) -> dict:
+    db.execute(
+        "INSERT OR IGNORE INTO economy (guild_id, user_id) VALUES (?, ?)",
+        (guild_id, user_id)
+    )
+    row = db.execute(
+        """SELECT balance, xp, level, last_xp, last_mine, last_cf
+           FROM economy WHERE guild_id = ? AND user_id = ?""",
+        (guild_id, user_id)
+    ).fetchone()
+    db.commit()
+    return dict(zip(("balance", "xp", "level", "last_xp", "last_mine", "last_cf"), row))
+
+def update_profile(guild_id: int, user_id: int, **values):
+    # Tên cột chỉ đến từ code, không bao giờ từ người dùng.
+    columns_sql = ", ".join(f"{name} = ?" for name in values)
+    db.execute(
+        f"UPDATE economy SET {columns_sql} WHERE guild_id = ? AND user_id = ?",
+        (*values.values(), guild_id, user_id)
+    )
+    db.commit()
+
+def xp_needed(level: int) -> int:
+    return 100 + level * 50
+
+def add_xp(guild_id: int, user_id: int, now: float):
+    """Cộng XP cho 1 tin nhắn. Trả về (level mới, thưởng) nếu lên cấp, ngược lại None."""
+    profile = get_profile(guild_id, user_id)
+    if now - profile["last_xp"] < XP_COOLDOWN:
+        return None
+    xp = profile["xp"] + random.randint(15, 25)
+    level = profile["level"]
+    balance = profile["balance"]
+    reward = 0
+    while xp >= xp_needed(level):
+        xp -= xp_needed(level)
+        level += 1
+        reward += level * LEVEL_REWARD
+    update_profile(
+        guild_id, user_id,
+        xp=xp, level=level, balance=balance + reward, last_xp=now
+    )
+    return (level, reward) if reward else None
+
+def play_game(guild_id: int, user_id: int, command: str, now: float) -> str:
+    """Xử lý 1 lệnh đã khớp GAME_COMMAND_RE và trả về câu trả lời."""
+    parts = command.lower().split()
+    action = parts[1]
+    profile = get_profile(guild_id, user_id)
+    balance = profile["balance"]
+
+    if action == "streamer":
+        return f"💰 Bạn đang có **{balance:,} {CURRENCY}**."
+
+    if action == "level":
+        return (
+            f"⭐ Level **{profile['level']}** | XP {profile['xp']}/{xp_needed(profile['level'])} "
+            f"| {balance:,} {CURRENCY}"
+        )
+
+    if action == "top":
+        rows = db.execute(
+            """SELECT user_id, level, balance FROM economy WHERE guild_id = ?
+               ORDER BY balance DESC LIMIT 10""",
+            (guild_id,)
+        ).fetchall()
+        return "🏆 **Top " + CURRENCY + "**\n" + "\n".join(
+            f"{i}. <@{uid}> — {bal:,} {CURRENCY} (level {lv})"
+            for i, (uid, lv, bal) in enumerate(rows, 1)
+        )
+
+    if action == "help":
+        return (
+            "🎮 **Lệnh game**\n"
+            "`pac cf <số tiền|all> [h|t]` — tung đồng xu\n"
+            "`pac mine` — đào tiền\n"
+            "`pac streamer` — xem số dư\n"
+            "`pac level` — xem cấp\n"
+            "`pac top` — bảng xếp hạng\n"
+            f"Chat để lên cấp và nhận {CURRENCY}."
+        )
+
+    if action == "mine":
+        wait = MINE_COOLDOWN - (now - profile["last_mine"])
+        if wait > 0:
+            return f"⏳ Chờ {int(wait) + 1} giây nữa mới đào tiếp được."
+        earned = random.randint(50, 200)
+        update_profile(guild_id, user_id, balance=balance + earned, last_mine=now)
+        return f"⛏️ Bạn đào được **{earned} {CURRENCY}**. Số dư: {balance + earned:,}."
+
+    # action == "cf"
+    args = parts[2:]
+    choice = "h"
+    if args and args[-1] in ("h", "t"):
+        choice = args.pop()
+    if not args:
+        return "Cách dùng: `pac cf <số tiền|all> [h|t]`"
+    bet = min(balance, CF_MAX_BET) if args[0] == "all" else int(args[0])
+    if bet <= 0 or bet > balance:
+        return f"❌ Không đủ tiền. Số dư: {balance:,} {CURRENCY}."
+    if bet > CF_MAX_BET:
+        return f"❌ Cược tối đa {CF_MAX_BET:,} {CURRENCY}."
+    wait = CF_COOLDOWN - (now - profile["last_cf"])
+    if wait > 0:
+        return f"⏳ Chờ {int(wait) + 1} giây nữa."
+
+    result = random.choice(("h", "t"))
+    won = result == choice
+    balance += bet if won else -bet
+    update_profile(guild_id, user_id, balance=balance, last_cf=now)
+    face = "Ngửa (h)" if result == "h" else "Sấp (t)"
+    outcome = f"🎉 Thắng **{bet:,}**" if won else f"💸 Thua **{bet:,}**"
+    return f"🪙 Ra **{face}**. {outcome} {CURRENCY}. Số dư: {balance:,}."
+
+def find_blocked_command(command_name: str):
+    """Trả về từ bị cấm trong tên lệnh (so khớp nguyên từ), hoặc None."""
+    words = [w for w in re.split(r"[\s_\-]+", command_name.lower()) if w]
+    if any(w in SAFE_COMMAND_WORDS for w in words):
+        return None
+    for word in words + ["".join(words)]:
+        if word in BLOCKED_COMMAND_WORDS:
+            return word
+    return None
 
 def add_blacklist(guild_id: int, user_id: int, reason: str):
     db.execute(
@@ -131,6 +309,19 @@ action_locks = set()
 defend_active = set()
 raid_active = set()
 slash_commands_synced = False
+
+game_reply_times = {}
+
+def has_management_permission(member) -> bool:
+    perms = getattr(member, "guild_permissions", None)
+    if perms is None:
+        return False
+    return any(
+        getattr(perms, name) for name in (
+            "administrator", "manage_guild", "manage_channels", "manage_roles",
+            "manage_messages", "moderate_members", "kick_members", "ban_members"
+        )
+    )
 
 def calculate_similarity(a: str, b: str) -> float:
     from difflib import SequenceMatcher
@@ -544,6 +735,108 @@ async def on_guild_role_delete(role: discord.Role):
         "role_delete"
     )
 
+# ---------- QUÉT LỆNH RAID / SPAM ----------
+async def delete_quietly(message: discord.Message):
+    try:
+        await message.delete()
+    except (discord.Forbidden, discord.HTTPException):
+        log.warning("Cannot delete message %s", message.id)
+
+async def scan_commands(message: discord.Message) -> bool:
+    """True nếu tin nhắn là lệnh raid/spam và đã bị xử lý."""
+    guild = message.guild
+    author = message.author
+    if author.id in GLOBAL_WHITELIST_IDS:
+        return False
+
+    # 1) Tin nhắn do bot trả lời slash command (kể cả app cài vào tài khoản cá nhân)
+    interaction = getattr(message, "interaction", None)
+    if interaction is not None:
+        word = find_blocked_command(interaction.name)
+        if word is None or is_protected_identity(guild, interaction.user.id):
+            return False
+        reason = f"Dùng lệnh bị cấm /{interaction.name} (từ khóa: {word})"
+        await delete_quietly(message)
+        await permanent_ban(guild, interaction.user, f"ANTI-RAID-COMMAND: {reason}")
+        # Ban luôn con bot đã chạy lệnh. Webhook thường không ban được.
+        if author.bot:
+            await permanent_ban(guild, author, f"ANTI-RAID-COMMAND: {reason}")
+        return True
+
+    # 2) Lệnh gõ bằng chữ: !nuke, ?spam, .raid ...
+    match = re.match(r"^[!?.$;/\-]([A-Za-z_\-]{3,30})(?:\s|$)", (message.content or "").strip())
+    if match is None or is_protected_identity(guild, author.id):
+        return False
+    word = find_blocked_command(match.group(1))
+    if word is None:
+        return False
+    reason = f"ANTI-RAID-COMMAND: gõ lệnh bị cấm (từ khóa: {word})"
+
+    # Bot không thể bị timeout nên vẫn ban như cũ.
+    if author.bot:
+        await delete_quietly(message)
+        await permanent_ban(guild, author, reason)
+        return True
+
+    # Người có quyền quản lý (trực tiếp hoặc qua role) được bỏ qua.
+    if has_management_permission(author):
+        return False
+
+    await delete_quietly(message)
+    try:
+        await author.timeout(TEXT_COMMAND_TIMEOUT, reason=f"[VETENT JR] {reason}")
+    except (AttributeError, discord.Forbidden, discord.HTTPException):
+        log.error(
+            "Cannot timeout %s in %s (need Moderate Members and a higher bot role)",
+            author.id, guild.name
+        )
+        return True
+    log.warning("[%s] TIMEOUT 24h: %s (%s) | %s", guild.name, author, author.id, reason)
+    try:
+        await message.channel.send(
+            f"⛔ {author.mention} bị hạn chế 24 giờ vì nhắn lệnh bị cấm.",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True
+            )
+        )
+    except discord.HTTPException:
+        log.warning("Cannot announce timeout in channel %s", message.channel.id)
+    return True
+
+async def handle_game(message: discord.Message):
+    key = (message.guild.id, message.author.id)
+    now = time.monotonic()
+    if now - game_reply_times.get(key, float("-inf")) < GAME_REPLY_INTERVAL:
+        return
+    game_reply_times[key] = now
+    reply = play_game(
+        message.guild.id, message.author.id, message.content.strip(), time.time()
+    )
+    try:
+        await message.reply(
+            reply,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+    except discord.HTTPException:
+        log.warning("Cannot reply to game command in channel %s", message.channel.id)
+
+async def reward_chat(message: discord.Message):
+    result = add_xp(message.guild.id, message.author.id, time.time())
+    if result is None:
+        return
+    level, reward = result
+    try:
+        await message.channel.send(
+            f"🎉 {message.author.mention} đã lên **level {level}** và nhận "
+            f"**{reward:,} {CURRENCY}**!",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True
+            )
+        )
+    except discord.HTTPException:
+        log.warning("Cannot send level-up message in channel %s", message.channel.id)
+
 # ---------- V4.2 AUTONOMOUS ANTI-SPAM / ANTI-BOT-SPAM ----------
 @bot.event
 async def on_message(message: discord.Message):
@@ -554,8 +847,18 @@ async def on_message(message: discord.Message):
     author = message.author
     content = (message.content or "").strip()
 
+    # Quét lệnh trước, vì bot được whitelist mới được bỏ qua.
+    if await scan_commands(message):
+        return
+
+    # Lệnh game của bot không tính là spam hay raid.
+    if not author.bot and GAME_COMMAND_RE.match(content):
+        await handle_game(message)
+        return
+
     if is_protected_identity(guild, author.id):
         if not author.bot:
+            await reward_chat(message)
             await bot.process_commands(message)
         return
 
@@ -661,6 +964,8 @@ async def on_message(message: discord.Message):
         return
 
     if not author.bot:
+        if not is_mass_mention:
+            await reward_chat(message)
         await bot.process_commands(message)
 
 # ---------- ANTI-INVITE FLOOD (PRESERVED FROM V1) ----------
@@ -849,10 +1154,13 @@ async def destroy_cmd(
     if isinstance(target, discord.CategoryChannel):
         channels = [
             c for c in target.channels
-            if isinstance(c, (discord.TextChannel, discord.ForumChannel))
+            if isinstance(c, discord.TextChannel)
         ]
         scope_text = f"danh mục **{target.name}**"
-    elif isinstance(target, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
+    elif isinstance(target, discord.ForumChannel):
+        channels = list(target.threads)
+        scope_text = f"kênh {target.mention}"
+    elif isinstance(target, (discord.TextChannel, discord.Thread)):
         channels = [target]
         scope_text = f"kênh {target.mention}"
     else:
@@ -900,18 +1208,89 @@ async def destroy_cmd(
         ephemeral=True
     )
 
+# ---------- /pac ----------
+@bot.tree.command(name="pac", description="Gửi thông báo role của server (Admin).")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.cooldown(1, 60.0, key=lambda i: i.guild_id)
+async def pac_cmd(interaction: discord.Interaction):
+    if (
+        not isinstance(interaction.user, discord.Member)
+        or not interaction.user.guild_permissions.administrator
+    ):
+        await interaction.response.send_message(
+            "Bạn cần quyền Administrator để dùng lệnh này.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await interaction.channel.send(
+            PAC_ANNOUNCEMENT,
+            allowed_mentions=discord.AllowedMentions(everyone=True)
+        )
+    except discord.HTTPException:
+        await interaction.followup.send("❌ Bot không gửi được tin ở kênh này.", ephemeral=True)
+        return
+    await interaction.followup.send("✅ Đã gửi thông báo.", ephemeral=True)
+
+@pac_cmd.error
+async def pac_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        await interaction.response.send_message(
+            f"⏳ Chờ {int(error.retry_after) + 1} giây rồi dùng lại.", ephemeral=True
+        )
+    else:
+        log.exception("/pac failed", exc_info=error)
+
+# ---------- /paccon ----------
+PACCON_AMOUNT = 5000
+
+@bot.tree.command(name="paccon", description="Cộng 5000 pacpacpac (Admin).")
+@app_commands.describe(member="Người nhận (bỏ trống = chính bạn)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def paccon_cmd(interaction: discord.Interaction, member: discord.Member = None):
+    if (
+        not isinstance(interaction.user, discord.Member)
+        or not interaction.user.guild_permissions.administrator
+    ):
+        await interaction.response.send_message(
+            "Bạn cần quyền Administrator để dùng lệnh này.", ephemeral=True
+        )
+        return
+
+    target = member or interaction.user
+    if target.bot:
+        await interaction.response.send_message(
+            "Không thể cộng tiền cho bot.", ephemeral=True
+        )
+        return
+
+    balance = get_profile(interaction.guild.id, target.id)["balance"] + PACCON_AMOUNT
+    update_profile(interaction.guild.id, target.id, balance=balance)
+    log.info("/paccon: %s gave %d to %s", interaction.user.id, PACCON_AMOUNT, target.id)
+    await interaction.response.send_message(
+        f"💰 Đã cộng **{PACCON_AMOUNT:,} {CURRENCY}** cho {target.mention}. "
+        f"Số dư: {balance:,}.",
+        ephemeral=True
+    )
+
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
 @commands.guild_only()
 async def help(ctx: commands.Context):
     embed = discord.Embed(
         title="🛡️ VETENT JR V4.2 - AUTONOMOUS SECURITY",
-        description="Autonomous Anti-Nuke | Similarity Anti-Spam 50%-100% | Anti-Bot Spam/Raid | Persistent Blacklist",
+        description="Autonomous Anti-Nuke | Similarity Anti-Spam | Raid Command Scanner | Anti-Bot Spam/Raid | Persistent Blacklist",
         color=discord.Color.blue()
     )
     embed.add_field(name="/deffend", value="Khóa phòng chat để phòng chống RAID (Admin)", inline=False)
     embed.add_field(name="/undeffend", value="Khôi phục quyền chat đã lưu trước /deffend (Admin)", inline=False)
     embed.add_field(name="/destroy [target]", value="Xóa tin nhắn trùng lặp ≥70% theo kênh/danh mục chọn sẵn (Admin)", inline=False)
+    embed.add_field(name="/pac", value="Gửi thông báo role, tag @everyone (Admin)", inline=False)
+    embed.add_field(name="/paccon [member]", value=f"Cộng 5000 {CURRENCY} (Admin)", inline=False)
+    embed.add_field(name="pac help", value=f"Mini game và level, tiền ảo {CURRENCY}", inline=False)
     embed.add_field(name="!unblacklist <ID>", value="Gỡ blacklist và ban (Chủ server)", inline=False)
     embed.add_field(name="!blacklist", value="Xem số ID đang bị blacklist", inline=False)
     await ctx.send(embed=embed)
