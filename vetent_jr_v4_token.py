@@ -129,6 +129,7 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 message_tracker = defaultdict(deque)
 bot_message_tracker = defaultdict(deque)
 join_tracker = defaultdict(deque)
+game_tracker = defaultdict(deque)
 action_locks = set()
 defend_active = set()
 raid_active = set()
@@ -586,7 +587,20 @@ async def on_message(message: discord.Message):
         return
 
     # Lệnh game do phần GAME xử lý, không tính vào chống spam, không bị ban
-    if not author.bot and PAC_CMD.fullmatch(content):
+    # Kể cả gõ sai cú pháp cũng không bị ban; gõ dồn dập thì chỉ bị xóa tin
+    head = content.split(maxsplit=1)[0].lower() if content else ""
+    if (not author.bot and not is_mass_mention and len(content) <= 60
+            and head in ("pac", "paccon", "xuanpac")):
+        sent = game_tracker[(guild.id, author.id)]
+        now = time.time()
+        sent.append(now)
+        while sent and now - sent[0] > 8:
+            sent.popleft()
+        if len(sent) > 5:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
         return
 
     tracker = bot_message_tracker if author.bot else message_tracker
@@ -947,6 +961,16 @@ async def pac(interaction: discord.Interaction):
         note += " Nhưng bot thiếu quyền **Mention @everyone** nên sẽ không ping được ai."
     await interaction.followup.send(note, ephemeral=True)
 
+# ---------- SLASH COMMAND: /level ----------
+@bot.tree.command(name="level", description="Xem cấp độ PAC.")
+@app_commands.guild_only()
+async def level_cmd(interaction: discord.Interaction, member: discord.Member = None):
+    who = member or interaction.user
+    lv, cur, need = level_of(user(who.id)["xp"])
+    await interaction.response.send_message(
+        f"⭐ **{who.display_name}** · cấp {lv} · {cur}/{need} XP",
+        allowed_mentions=NO_PING)
+
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
 @commands.guild_only()
@@ -1231,15 +1255,66 @@ class HighLow(OwnerView):
                 await self.message.edit(content=content, view=None)
 
 
+class Mines(OwnerView):
+    """Lưới 3x3. Mở ô an toàn để tăng hệ số, 'pac out' hoặc nút Rút để lấy tiền."""
+    def __init__(self, cog, uid, bet, bombs):
+        super().__init__(uid, timeout=120)
+        self.cog, self.bet, self.mult = cog, bet, 1.0
+        self.bombs = set(random.sample(range(9), bombs))
+        self.opened = set()
+        for n in range(9):
+            b = discord.ui.Button(label="❔", row=n // 3)
+            b.callback = self.picker(n, b)
+            self.add_item(b)
+        out = discord.ui.Button(label="Rút tiền", style=discord.ButtonStyle.success, row=3)
+        out.callback = self.out
+        self.add_item(out)
+
+    def text(self, extra=""):
+        return (f"💣 Cược **{self.bet:,}** · {len(self.bombs)} mìn\n"
+                f"x{self.mult:.2f} = **{int(self.bet * self.mult):,} {CUR}**\n{extra}")
+
+    def close(self):
+        self.done = True
+        self.stop()
+        self.cog.playing.discard(self.owner_id)
+        self.cog.hl.pop(self.owner_id, None)
+
+    def cash_out(self):
+        self.close()
+        pay = int(self.bet * self.mult)
+        add(self.owner_id, pay)
+        return f"💰 Đã rút **{pay:,} {CUR}**."
+
+    def picker(self, n, button):
+        async def pick(i):
+            if self.done or n in self.opened:
+                return
+            if n in self.bombs:
+                self.close()
+                return await i.response.edit_message(
+                    content=f"💥 Trúng mìn! Mất {self.bet:,} {CUR}.", view=None)
+            left = 9 - len(self.opened)
+            self.mult *= left / (left - len(self.bombs)) * (1 if self.opened else 0.95)
+            self.opened.add(n)
+            button.label, button.disabled = "💎", True
+            if len(self.opened) == 9 - len(self.bombs):
+                return await i.response.edit_message(content=self.cash_out(), view=None)
+            await i.response.edit_message(content=self.text(), view=self)
+        return pick
+
+    async def out(self, i):
+        if not self.done:
+            await i.response.edit_message(content=self.cash_out(), view=None)
+
+    async def on_timeout(self):
+        if not self.done:
+            content = self.cash_out()
+            if self.message:
+                await self.message.edit(content=content, view=None)
+
+
 # ---------------- LỆNH GAME ----------------
-# Tin đúng cú pháp lệnh game (không chứa @everyone / @role)
-PAC_CMD = re.compile(
-    r"(?:pac(?:\s+(?:help|donate|balance|daily|mine|hunt|h|zoo|sell|shop|out|divorce|cf|coinflip|"
-    r"slots|s|bj|blackjack|hl|buy|streamer|level|lv|top))?"
-    r"(?:\s+(?:\d{1,13}|all|h|t|on|off|cash|level|<@!?\d+>)){0,2}"
-    r"|(?:paccon|xuanpac)\s+give\s+<@!?\d+>\s+\d{1,13})",
-    re.IGNORECASE
-)
 GAME_COOLDOWN = 5.0
 
 
@@ -1335,7 +1410,7 @@ class Pac(commands.Cog):
     # ----- tiền -----
     async def c_help(self, m, args):
         await self.say(m, "**Lệnh PAC**\n"
-            "`pac donate` xem tiền · `pac daily` · `pac mine`\n"
+            "`pac donate` xem tiền · `pac daily` · `pac mine` (đào) · `pac mine <tiền> [mìn]`\n"
             "`pac cf <tiền|all> [h|t]` · `pac slots <tiền>` · `pac bj <tiền>` · "
             "`pac hl <tiền>` · `pac out`\n"
             "`pac hunt` · `pac zoo` · `pac sell`\n"
@@ -1391,6 +1466,19 @@ class Pac(commands.Cog):
 
     # ----- kiếm tiền -----
     async def c_mine(self, m, args):
+        if args:  # pac mine <tiền|all> [số mìn 1-8]
+            bombs = args[1] if len(args) > 1 else "3"
+            if bombs not in [str(n) for n in range(1, 9)]:
+                return await self.say(m, "Số mìn từ 1 đến 8.")
+            if m.author.id in self.playing:
+                return await self.say(m, "Hãy chơi xong ván đang mở đã.")
+            bet = await self.bet_from(m, args[0])
+            if not bet:
+                return
+            self.playing.add(m.author.id)
+            view = self.hl[m.author.id] = Mines(self, m.author.id, bet, int(bombs))
+            view.message = await self.say(m, view.text(), view=view)
+            return
         name, value, _ = random.choices(ORES, weights=[o[2] for o in ORES])[0]
         add(m.author.id, value)
         await self.say(m, f"⛏️ Đào được {name}! +{value:,} {CUR}")
@@ -1467,7 +1555,7 @@ class Pac(commands.Cog):
     async def c_out(self, m, args):
         view = self.hl.get(m.author.id)
         if not view or view.done:
-            return await self.say(m, "Bạn không có ván `pac hl` nào.")
+            return await self.say(m, "Bạn không có ván `pac mine` hay `pac hl` nào.")
         text = view.cash_out()
         if view.message:
             await view.message.edit(content=text, view=None)
