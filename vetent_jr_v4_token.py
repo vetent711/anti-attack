@@ -1874,21 +1874,10 @@ class VetentAI(commands.Cog):
         if not content:
             return
 
-        # Kích hoạt khi có chữ "vetent", reply tin nhắn bot hoặc mention/tag bot.
+        # Chỉ kích hoạt khi nội dung tin nhắn có chứa tên "vetent".
+        # Không cần mention/tag bot hoặc reply vào tin nhắn của bot.
         has_name = re.search(r"vetent", content, flags=re.IGNORECASE) is not None
-        is_mention = self.bot.user is not None and self.bot.user in message.mentions
-        is_reply_to_bot = False
-
-        if message.reference and message.reference.message_id:
-            replied = message.reference.resolved
-            if replied is None:
-                try:
-                    replied = await message.channel.fetch_message(message.reference.message_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    replied = None
-            is_reply_to_bot = replied is not None and self.bot.user is not None and replied.author.id == self.bot.user.id
-
-        if not (has_name or is_mention or is_reply_to_bot):
+        if not has_name:
             return
 
         prompt = content
@@ -1909,6 +1898,16 @@ class VetentAI(commands.Cog):
 @bot.event
 async def on_ready():
     global slash_commands_synced
+
+    # Nạp AI Cog đúng một lần. on_ready có thể chạy lại khi Discord reconnect.
+    if bot.get_cog("VetentAI") is None:
+        try:
+            await bot.add_cog(VetentAI(bot))
+            log.info("Gemini AI Cog loaded successfully | model=%s | api_key=%s",
+                     GEMINI_MODEL, "configured" if GEMINI_API_KEY else "MISSING")
+        except Exception:
+            log.exception("Could not load Gemini AI Cog")
+
     if not slash_commands_synced:
         try:
             synced = await bot.tree.sync()
