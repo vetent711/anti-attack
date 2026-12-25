@@ -1,12 +1,12 @@
 import os
+import random
 import re
 import time
-import random
-import datetime
 import asyncio
 import logging
 import sqlite3
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from threading import Thread
 
 import discord
@@ -31,7 +31,7 @@ GLOBAL_WHITELIST_IDS = {
 
 SPAM_MSG_LIMIT = int(os.getenv("SPAM_MSG_LIMIT", "5"))
 SPAM_TIME_WINDOW = float(os.getenv("SPAM_TIME_WINDOW", "4"))
-SPAM_SIMILARITY_THRESHOLD = min(1.0, max(0.50, float(os.getenv("SPAM_SIMILARITY_THRESHOLD", "0.80"))))
+SPAM_SIMILARITY_THRESHOLD = min(1.0, max(0.50, float(os.getenv("SPAM_SIMILARITY_THRESHOLD", "0.50"))))
 SIMILAR_SPAM_COUNT = int(os.getenv("SIMILAR_SPAM_COUNT", "3"))
 SIMILAR_SPAM_WINDOW = float(os.getenv("SIMILAR_SPAM_WINDOW", "8"))
 PURGE_LIMIT_PER_CHANNEL = int(os.getenv("PURGE_LIMIT_PER_CHANNEL", "500"))
@@ -41,51 +41,6 @@ RAID_TIME_WINDOW = 10.0
 
 AUDIT_RETRIES = 6
 AUDIT_RETRY_DELAY = 0.8
-
-# ---------- QUÉT LỆNH RAID / SPAM ----------
-# Lệnh của bot khác (hoặc lệnh gõ tay dạng !nuke, ?spam...) có 1 trong các từ này sẽ bị ban.
-BLOCKED_COMMAND_WORDS = {
-    w.strip().lower()
-    for w in os.getenv(
-        "BLOCKED_COMMAND_WORDS",
-        "raid,spam,nuke,nuka,spamraid,raidspam,massraid,massping,massdm,dmall,massban,masskick,flood"
-    ).split(",")
-    if w.strip()
-}
-# Lệnh chứa các từ này là lệnh phòng chống, KHÔNG ban (ví dụ /antiraid, /spam filter).
-SAFE_COMMAND_WORDS = {
-    "anti", "antiraid", "antispam", "antinuke", "automod", "filter", "protect", "protection",
-    "config", "settings", "setup", "off", "disable", "stop", "report", "check", "status"
-}
-
-TEXT_COMMAND_TIMEOUT = datetime.timedelta(hours=24)
-GAME_REPLY_INTERVAL = 2.0   # giây; gửi lệnh game nhanh hơn thì bot im lặng
-
-# ---------- TIỀN ẢO / LEVEL / MINI GAME ----------
-CURRENCY = "pacpacpac"
-XP_COOLDOWN = 60          # giây giữa 2 lần nhận XP
-MINE_COOLDOWN = 60        # giây giữa 2 lần pac mine
-CF_COOLDOWN = 5           # giây giữa 2 lần pac cf
-CF_MAX_BET = 100_000
-LEVEL_REWARD = 500        # thưởng = level mới x LEVEL_REWARD
-
-PAC_ANNOUNCEMENT = (
-    "YÊU BỐ ĐƯỜNG QUANG CƯỜNG - ROLE SERVER SẼ KHÔNG CHO TỰ TIỆN , "
-    "THAM GIA EVENT HÀNG TUẦN THÌ SẼ CÓ ROLE , HOẶC ĐĂNG KÍ VÀ THEO DÕI KÊNH "
-    "XUANPAC - CƯƠNG QUÀNG THÌ SẼ CÓ ROLE @everyone"
-)
-
-# Chỉ đúng cú pháp game mới được miễn bộ lọc tin nhắn giống nhau.
-GAME_COMMAND_RE = re.compile(
-    r"^pac\s+(?:"
-    r"cf\s+(?:\d{1,9}|all)(?:\s+(?:h|t|heads|tails))?"
-    r"|mine\s+(?:\d{1,9}|all)"
-    r"|streamer|level|top|help"
-    r"|give\s+<@!?\d+>\s+\d{1,12}"
-    r")$",
-    re.IGNORECASE
-)
-PACCON_COMMAND_RE = re.compile(r"^paccon\s+<@!?\d+>\s+\d{1,12}$", re.IGNORECASE)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -132,144 +87,7 @@ if "send_messages_in_threads" not in columns:
     db.execute(
         "ALTER TABLE lockdown_backup ADD COLUMN send_messages_in_threads INTEGER"
     )
-db.execute("""
-CREATE TABLE IF NOT EXISTS economy (
-    guild_id INTEGER NOT NULL,
-    user_id INTEGER NOT NULL,
-    balance INTEGER NOT NULL DEFAULT 0,
-    xp INTEGER NOT NULL DEFAULT 0,
-    level INTEGER NOT NULL DEFAULT 0,
-    last_xp REAL NOT NULL DEFAULT 0,
-    last_mine REAL NOT NULL DEFAULT 0,
-    last_cf REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (guild_id, user_id)
-)
-""")
 db.commit()
-
-def get_profile(guild_id: int, user_id: int) -> dict:
-    db.execute(
-        "INSERT OR IGNORE INTO economy (guild_id, user_id) VALUES (?, ?)",
-        (guild_id, user_id)
-    )
-    row = db.execute(
-        """SELECT balance, xp, level, last_xp, last_mine, last_cf
-           FROM economy WHERE guild_id = ? AND user_id = ?""",
-        (guild_id, user_id)
-    ).fetchone()
-    db.commit()
-    return dict(zip(("balance", "xp", "level", "last_xp", "last_mine", "last_cf"), row))
-
-def update_profile(guild_id: int, user_id: int, **values):
-    # Tên cột chỉ đến từ code, không bao giờ từ người dùng.
-    columns_sql = ", ".join(f"{name} = ?" for name in values)
-    db.execute(
-        f"UPDATE economy SET {columns_sql} WHERE guild_id = ? AND user_id = ?",
-        (*values.values(), guild_id, user_id)
-    )
-    db.commit()
-
-def xp_needed(level: int) -> int:
-    return 100 + level * 50
-
-def add_xp(guild_id: int, user_id: int, now: float):
-    """Cộng XP cho 1 tin nhắn. Trả về (level mới, thưởng) nếu lên cấp, ngược lại None."""
-    profile = get_profile(guild_id, user_id)
-    if now - profile["last_xp"] < XP_COOLDOWN:
-        return None
-    xp = profile["xp"] + random.randint(15, 25)
-    level = profile["level"]
-    balance = profile["balance"]
-    reward = 0
-    while xp >= xp_needed(level):
-        xp -= xp_needed(level)
-        level += 1
-        reward += level * LEVEL_REWARD
-    update_profile(
-        guild_id, user_id,
-        xp=xp, level=level, balance=balance + reward, last_xp=now
-    )
-    return (level, reward) if reward else None
-
-def play_game(guild_id: int, user_id: int, command: str, now: float) -> str:
-    """Xử lý 1 lệnh đã khớp GAME_COMMAND_RE và trả về câu trả lời."""
-    parts = command.lower().split()
-    action = parts[1]
-    profile = get_profile(guild_id, user_id)
-    balance = profile["balance"]
-
-    if action == "streamer":
-        return f"💰 Bạn đang có **{balance:,} {CURRENCY}**."
-
-    if action == "level":
-        return (
-            f"⭐ Level **{profile['level']}** | XP {profile['xp']}/{xp_needed(profile['level'])} "
-            f"| {balance:,} {CURRENCY}"
-        )
-
-    if action == "top":
-        rows = db.execute(
-            """SELECT user_id, level, balance FROM economy WHERE guild_id = ?
-               ORDER BY balance DESC LIMIT 10""",
-            (guild_id,)
-        ).fetchall()
-        return "🏆 **Top " + CURRENCY + "**\n" + "\n".join(
-            f"{i}. <@{uid}> — {bal:,} {CURRENCY} (level {lv})"
-            for i, (uid, lv, bal) in enumerate(rows, 1)
-        )
-
-    if action == "help":
-        return (
-            "🎮 **Lệnh game**\n"
-            "`pac cf <số tiền|all> [h|t]` — tung đồng xu\n"
-            "`pac mine` — đào tiền\n"
-            "`pac streamer` — xem số dư\n"
-            "`pac level` — xem cấp\n"
-            "`pac top` — bảng xếp hạng\n"
-            f"Chat để lên cấp và nhận {CURRENCY}."
-        )
-
-    if action == "mine":
-        wait = MINE_COOLDOWN - (now - profile["last_mine"])
-        if wait > 0:
-            return f"⏳ Chờ {int(wait) + 1} giây nữa mới đào tiếp được."
-        earned = random.randint(50, 200)
-        update_profile(guild_id, user_id, balance=balance + earned, last_mine=now)
-        return f"⛏️ Bạn đào được **{earned} {CURRENCY}**. Số dư: {balance + earned:,}."
-
-    # action == "cf"
-    args = parts[2:]
-    choice = "h"
-    if args and args[-1] in ("h", "t"):
-        choice = args.pop()
-    if not args:
-        return "Cách dùng: `pac cf <số tiền|all> [h|t]`"
-    bet = min(balance, CF_MAX_BET) if args[0] == "all" else int(args[0])
-    if bet <= 0 or bet > balance:
-        return f"❌ Không đủ tiền. Số dư: {balance:,} {CURRENCY}."
-    if bet > CF_MAX_BET:
-        return f"❌ Cược tối đa {CF_MAX_BET:,} {CURRENCY}."
-    wait = CF_COOLDOWN - (now - profile["last_cf"])
-    if wait > 0:
-        return f"⏳ Chờ {int(wait) + 1} giây nữa."
-
-    result = random.choice(("h", "t"))
-    won = result == choice
-    balance += bet if won else -bet
-    update_profile(guild_id, user_id, balance=balance, last_cf=now)
-    face = "Ngửa (h)" if result == "h" else "Sấp (t)"
-    outcome = f"🎉 Thắng **{bet:,}**" if won else f"💸 Thua **{bet:,}**"
-    return f"🪙 Ra **{face}**. {outcome} {CURRENCY}. Số dư: {balance:,}."
-
-def find_blocked_command(command_name: str):
-    """Trả về từ bị cấm trong tên lệnh (so khớp nguyên từ), hoặc None."""
-    words = [w for w in re.split(r"[\s_\\-]+", command_name.lower()) if w]
-    if any(w in SAFE_COMMAND_WORDS for w in words):
-        return None
-    for word in words + ["".join(words)]:
-        if word in BLOCKED_COMMAND_WORDS:
-            return word
-    return None
 
 def add_blacklist(guild_id: int, user_id: int, reason: str):
     db.execute(
@@ -315,19 +133,6 @@ action_locks = set()
 defend_active = set()
 raid_active = set()
 slash_commands_synced = False
-
-game_reply_times = {}
-
-def has_management_permission(member) -> bool:
-    perms = getattr(member, "guild_permissions", None)
-    if perms is None:
-        return False
-    return any(
-        getattr(perms, name) for name in (
-            "administrator", "manage_guild", "manage_channels", "manage_roles",
-            "manage_messages", "moderate_members", "kick_members", "ban_members"
-        )
-    )
 
 def calculate_similarity(a: str, b: str) -> float:
     from difflib import SequenceMatcher
@@ -741,113 +546,6 @@ async def on_guild_role_delete(role: discord.Role):
         "role_delete"
     )
 
-# ---------- QUÉT LỆNH RAID / SPAM ----------
-async def delete_quietly(message: discord.Message):
-    try:
-        await message.delete()
-    except (discord.Forbidden, discord.HTTPException):
-        log.warning("Cannot delete message %s", message.id)
-
-async def scan_commands(message: discord.Message) -> bool:
-    """True nếu tin nhắn là lệnh raid/spam và đã bị xử lý."""
-    guild = message.guild
-    author = message.author
-    if author.id in GLOBAL_WHITELIST_IDS:
-        return False
-
-    # 1) Tin nhắn do bot trả lời slash command (kể cả app cài vào tài khoản cá nhân)
-    interaction = getattr(message, "interaction", None)
-    if interaction is not None:
-        word = find_blocked_command(interaction.name)
-        if word is None or is_protected_identity(guild, interaction.user.id):
-            return False
-        reason = f"Dùng lệnh bị cấm /{interaction.name} (từ khóa: {word})"
-        await delete_quietly(message)
-        await permanent_ban(guild, interaction.user, f"ANTI-RAID-COMMAND: {reason}")
-        # Ban luôn con bot đã chạy lệnh. Webhook thường không ban được.
-        if author.bot:
-            await permanent_ban(guild, author, f"ANTI-RAID-COMMAND: {reason}")
-        return True
-
-    # 2) Lệnh gõ bằng chữ: !nuke, ?spam, .raid ...
-    match = re.match(r"^[!?.$;/\\-]([A-Za-z_-]{3,30})(?:\s|$)", (message.content or "").strip())
-    if match is None or is_protected_identity(guild, author.id):
-        return False
-    word = find_blocked_command(match.group(1))
-    if word is None:
-        return False
-    reason = f"ANTI-RAID-COMMAND: gõ lệnh bị cấm (từ khóa: {word})"
-
-    # Bot không thể bị timeout nên vẫn ban như cũ.
-    if author.bot:
-        await delete_quietly(message)
-        await permanent_ban(guild, author, reason)
-        return True
-
-    # Người có quyền quản lý (trực tiếp hoặc qua role) được bỏ qua.
-    if has_management_permission(author):
-        return False
-
-    await delete_quietly(message)
-    try:
-        await author.timeout(TEXT_COMMAND_TIMEOUT, reason=f"[VETENT JR] {reason}")
-    except (AttributeError, discord.Forbidden, discord.HTTPException):
-        log.error(
-            "Cannot timeout %s in %s (need Moderate Members and a higher bot role)",
-            author.id, guild.name
-        )
-        return True
-    log.warning("[%s] TIMEOUT 24h: %s (%s) | %s", guild.name, author, author.id, reason)
-    try:
-        await message.channel.send(
-            f"⛔ {author.mention} bị hạn chế 24 giờ vì nhắn lệnh bị cấm.",
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=False, users=True
-            )
-        )
-    except discord.HTTPException:
-        log.warning("Cannot announce timeout in channel %s", message.channel.id)
-    return True
-
-async def handle_game(message: discord.Message):
-    key = (message.guild.id, message.author.id)
-    now = time.monotonic()
-    if now - game_reply_times.get(key, float("-inf")) < GAME_REPLY_INTERVAL:
-        return
-    game_reply_times[key] = now
-    reply = play_game(
-        message.guild.id, message.author.id, message.content.strip(), time.time()
-    )
-    try:
-        await message.reply(
-            reply,
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions.none()
-        )
-    except discord.HTTPException:
-        try:
-            await message.channel.send(
-                reply, allowed_mentions=discord.AllowedMentions.none()
-            )
-        except discord.HTTPException:
-            log.warning("Cannot reply to game command in channel %s", message.channel.id)
-
-async def reward_chat(message: discord.Message):
-    result = add_xp(message.guild.id, message.author.id, time.time())
-    if result is None:
-        return
-    level, reward = result
-    try:
-        await message.channel.send(
-            f"🎉 {message.author.mention} đã lên **level {level}** và nhận "
-            f"**{reward:,} {CURRENCY}**!",
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=False, users=True
-            )
-        )
-    except discord.HTTPException:
-        log.warning("Cannot send level-up message in channel %s", message.channel.id)
-
 # ---------- V4.2 AUTONOMOUS ANTI-SPAM / ANTI-BOT-SPAM ----------
 @bot.event
 async def on_message(message: discord.Message):
@@ -858,22 +556,8 @@ async def on_message(message: discord.Message):
     author = message.author
     content = (message.content or "").strip()
 
-    # Quét lệnh trước, vì bot được whitelist mới được bỏ qua.
-    if await scan_commands(message):
-        return
-
-    # Lệnh PAC dạng chat không cần dấu /; bỏ qua bộ đếm anti-spam.
-    if not author.bot and (
-        GAME_COMMAND_RE.match(content)
-        or PACCON_COMMAND_RE.match(content)
-        or content.lower().startswith("paccon ")
-    ):
-        if await handle_pac_chat_command(message):
-            return
-
     if is_protected_identity(guild, author.id):
         if not author.bot:
-            await reward_chat(message)
             await bot.process_commands(message)
         return
 
@@ -899,6 +583,10 @@ async def on_message(message: discord.Message):
             "Gửi ký tự gây lag / tin nhắn quá dài",
             spam_content=content
         )
+        return
+
+    # Lệnh game do phần GAME xử lý, không tính vào chống spam, không bị ban
+    if not author.bot and PAC_CMD.fullmatch(content):
         return
 
     tracker = bot_message_tracker if author.bot else message_tracker
@@ -979,8 +667,6 @@ async def on_message(message: discord.Message):
         return
 
     if not author.bot:
-        if not is_mass_mention:
-            await reward_chat(message)
         await bot.process_commands(message)
 
 # ---------- ANTI-INVITE FLOOD (PRESERVED FROM V1) ----------
@@ -1169,13 +855,10 @@ async def destroy_cmd(
     if isinstance(target, discord.CategoryChannel):
         channels = [
             c for c in target.channels
-            if isinstance(c, discord.TextChannel)
+            if isinstance(c, (discord.TextChannel, discord.ForumChannel))
         ]
         scope_text = f"danh mục **{target.name}**"
-    elif isinstance(target, discord.ForumChannel):
-        channels = list(target.threads)
-        scope_text = f"kênh {target.mention}"
-    elif isinstance(target, (discord.TextChannel, discord.Thread)):
+    elif isinstance(target, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
         channels = [target]
         scope_text = f"kênh {target.mention}"
     else:
@@ -1223,187 +906,46 @@ async def destroy_cmd(
         ephemeral=True
     )
 
-# ---------- /pac ----------
+# ---------- SLASH COMMAND: /pac ----------
+PAC_MESSAGE = (
+    "YÊU BỐ ĐƯỜNG QUANG CƯỜNG - ROLE SERVER SẼ KHÔNG CHO TỰ TIỆN , "
+    "THAM GIA EVENT HÀNG TUẦN THÌ SẼ CÓ ROLE , HOẶC ĐĂNG KÍ VÀ THEO DÕI KÊNH "
+    "XUANPAC - CƯƠNG QUÀNG THÌ SẼ CÓ ROLE @everyone"
+)
+
 @bot.tree.command(name="pac", description="Gửi thông báo role của server (Admin).")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.cooldown(1, 60.0, key=lambda i: i.guild_id)
-async def pac_cmd(interaction: discord.Interaction):
+async def pac(interaction: discord.Interaction):
     if (
         not isinstance(interaction.user, discord.Member)
         or not interaction.user.guild_permissions.administrator
     ):
         await interaction.response.send_message(
-            "Bạn cần quyền Administrator để dùng lệnh này.", ephemeral=True
+            "Bạn cần quyền Administrator để dùng lệnh này.",
+            ephemeral=True
         )
         return
 
     await interaction.response.defer(ephemeral=True)
+
     try:
         await interaction.channel.send(
-            PAC_ANNOUNCEMENT,
+            PAC_MESSAGE,
             allowed_mentions=discord.AllowedMentions(everyone=True)
         )
     except discord.HTTPException:
-        await interaction.followup.send("❌ Bot không gửi được tin ở kênh này.", ephemeral=True)
-        return
-    await interaction.followup.send("✅ Đã gửi thông báo.", ephemeral=True)
-
-@pac_cmd.error
-async def pac_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.CommandOnCooldown):
-        await interaction.response.send_message(
-            f"⏳ Chờ {int(error.retry_after) + 1} giây rồi dùng lại.", ephemeral=True
+        log.exception("/pac failed in guild %s", interaction.guild_id)
+        await interaction.followup.send(
+            "❌ Bot không gửi được tin trong kênh này. Hãy kiểm tra quyền của bot.",
+            ephemeral=True
         )
-    else:
-        log.exception("/pac failed", exc_info=error)
-
-# ---------- PACCON / PAC GAMES: CHAT COMMANDS ----------
-async def handle_paccon_message(message: discord.Message):
-    match = re.fullmatch(r"paccon\s+<@!?(\d+)>\s+(\d{1,12})", message.content.strip(), re.IGNORECASE)
-    if not match:
-        return False
-    if not isinstance(message.author, discord.Member) or not message.author.guild_permissions.administrator:
-        await message.reply("❌ Chỉ Administrator mới được dùng `paccon`.", mention_author=False)
-        return True
-    target_id, amount = int(match.group(1)), int(match.group(2))
-    target = message.guild.get_member(target_id)
-    if target is None:
-        try:
-            target = await message.guild.fetch_member(target_id)
-        except (discord.NotFound, discord.HTTPException):
-            await message.reply("❌ Không tìm thấy người nhận trong server.", mention_author=False)
-            return True
-    if target.bot or amount <= 0:
-        await message.reply("❌ Người nhận không hợp lệ hoặc số tiền phải lớn hơn 0.", mention_author=False)
-        return True
-    profile = get_profile(message.guild.id, target.id)
-    new_balance = profile["balance"] + amount
-    update_profile(message.guild.id, target.id, balance=new_balance)
-    await message.reply(
-        f"💰 Đã cộng **{amount:,} {CURRENCY}** cho {target.mention}. Số dư: **{new_balance:,}**.",
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
-    )
-    return True
-
-
-async def handle_coinflip_message(message: discord.Message, amount_text: str, side_text: str):
-    profile = get_profile(message.guild.id, message.author.id)
-    balance = profile["balance"]
-    bet = min(balance, CF_MAX_BET) if amount_text.lower() == "all" else int(amount_text)
-    if bet <= 0 or bet > balance:
-        await message.reply(f"❌ Không đủ tiền. Số dư: **{balance:,} {CURRENCY}**.", mention_author=False)
         return
-    if bet > CF_MAX_BET:
-        await message.reply(f"❌ Cược tối đa **{CF_MAX_BET:,} {CURRENCY}**.", mention_author=False)
-        return
-    wait = CF_COOLDOWN - (time.time() - profile["last_cf"])
-    if wait > 0:
-        await message.reply(f"⏳ Chờ {int(wait) + 1} giây nữa.", mention_author=False)
-        return
-    side = {"h": "heads", "t": "tails"}.get(side_text.lower(), side_text.lower())
-    result = random.choice(("heads", "tails"))
-    won = result == side
-    new_balance = balance + bet if won else balance - bet
-    update_profile(message.guild.id, message.author.id, balance=new_balance, last_cf=time.time())
-    embed = discord.Embed(
-        description=(
-            f"**{message.author.display_name}** cược **{bet:,} {CURRENCY}** và chọn **{side.title()}**.\n\n"
-            f"Đồng xu đang xoay... 🪙 **{result.title()}**\n"
-            f"{'🎉 Bạn thắng +' if won else '💸 Bạn thua '}{bet:,} {CURRENCY}!\n"
-            f"**Số dư:** {new_balance:,} {CURRENCY}"
-        ),
-        color=discord.Color.green() if won else discord.Color.red()
-    )
-    await message.reply(embed=embed, mention_author=False)
 
-
-async def start_mines_from_message(message: discord.Message, amount_text: str):
-    guild_id, user_id = message.guild.id, message.author.id
-    key = (guild_id, user_id)
-    if key in active_mine_games:
-        await message.reply("⏳ Bạn đang có một ván Mines chưa kết thúc.", mention_author=False)
-        return
-    profile = get_profile(guild_id, user_id)
-    balance = profile["balance"]
-    amount = min(balance, CF_MAX_BET) if amount_text.lower() == "all" else int(amount_text)
-    if amount <= 0 or amount > balance:
-        await message.reply(f"❌ Không đủ tiền. Số dư: **{balance:,} {CURRENCY}**.", mention_author=False)
-        return
-    if amount > CF_MAX_BET:
-        await message.reply(f"❌ Cược tối đa **{CF_MAX_BET:,} {CURRENCY}**.", mention_author=False)
-        return
-    wait = MINE_COOLDOWN - (time.time() - profile["last_mine"])
-    if wait > 0:
-        await message.reply(f"⏳ Chờ {int(wait) + 1} giây nữa mới chơi tiếp được.", mention_author=False)
-        return
-    update_profile(guild_id, user_id, balance=balance - amount, last_mine=time.time())
-    view = MinesGameView(guild_id, user_id, amount, set(random.sample(range(9), 3)))
-    active_mine_games[key] = view
-    view.message = await message.reply(embed=view._game_embed(), view=view, mention_author=False)
-
-
-async def handle_pac_chat_command(message: discord.Message):
-    content = message.content.strip()
-    lower = content.lower()
-
-    if lower.startswith("paccon "):
-        return await handle_paccon_message(message)
-
-    give = re.fullmatch(r"pac\s+give\s+<@!?(\d+)>\s+(\d{1,12})", content, re.IGNORECASE)
-    if give:
-        target_id, amount = int(give.group(1)), int(give.group(2))
-        target = message.guild.get_member(target_id)
-        if target is None:
-            try:
-                target = await message.guild.fetch_member(target_id)
-            except (discord.NotFound, discord.HTTPException):
-                await message.reply("❌ Không tìm thấy người nhận trong server.", mention_author=False)
-                return True
-        if target.bot or target.id == message.author.id or amount <= 0:
-            await message.reply("❌ Người nhận không hợp lệ hoặc số tiền phải lớn hơn 0.", mention_author=False)
-            return True
-        sender_profile = get_profile(message.guild.id, message.author.id)
-        target_profile = get_profile(message.guild.id, target.id)
-        if sender_profile["balance"] < amount:
-            await message.reply(f"❌ Bạn không đủ {CURRENCY}. Số dư: **{sender_profile['balance']:,}**.", mention_author=False)
-            return True
-        update_profile(message.guild.id, message.author.id, balance=sender_profile["balance"] - amount)
-        update_profile(message.guild.id, target.id, balance=target_profile["balance"] + amount)
-        await message.reply(
-            f"💸 {message.author.mention} đã chuyển **{amount:,} {CURRENCY}** cho {target.mention}.",
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
-        )
-        return True
-
-    if lower in ("pac streamer", "pac level", "pac top", "pac help"):
-        await handle_game(message)
-        return True
-
-    cf = re.fullmatch(r"pac\s+cf\s+(\d{1,9}|all)(?:\s+(heads|tails|h|t))?", content, re.IGNORECASE)
-    if cf:
-        await handle_coinflip_message(message, cf.group(1), cf.group(2) or "heads")
-        return True
-
-    mine = re.fullmatch(r"pac\s+mine\s+(\d{1,9}|all)", content, re.IGNORECASE)
-    if mine:
-        await start_mines_from_message(message, mine.group(1))
-        return True
-    return False
-
-
-@bot.tree.command(name="level", description="Xem level, XP và số dư pacpacpac hiện tại.")
-@app_commands.guild_only()
-async def level_slash_cmd(interaction: discord.Interaction):
-    profile = get_profile(interaction.guild.id, interaction.user.id)
-    await interaction.response.send_message(
-        f"⭐ **Level {profile['level']}** | XP **{profile['xp']}/{xp_needed(profile['level'])}** | "
-        f"💰 **{profile['balance']:,} {CURRENCY}**",
-        ephemeral=True
-    )
-
+    note = "✅ Đã gửi thông báo."
+    if not interaction.app_permissions.mention_everyone:
+        note += " Nhưng bot thiếu quyền **Mention @everyone** nên sẽ không ping được ai."
+    await interaction.followup.send(note, ephemeral=True)
 
 # ---------- ADMIN COMMANDS ----------
 @bot.command()
@@ -1411,21 +953,16 @@ async def level_slash_cmd(interaction: discord.Interaction):
 async def help(ctx: commands.Context):
     embed = discord.Embed(
         title="🛡️ VETENT JR V4.2 - AUTONOMOUS SECURITY",
-        description="Autonomous Anti-Nuke | Similarity Anti-Spam | Raid Command Scanner | Anti-Bot Spam/Raid | Persistent Blacklist",
+        description="Autonomous Anti-Nuke | Similarity Anti-Spam 50%-100% | Anti-Bot Spam/Raid | Persistent Blacklist",
         color=discord.Color.blue()
     )
     embed.add_field(name="/deffend", value="Khóa phòng chat để phòng chống RAID (Admin)", inline=False)
     embed.add_field(name="/undeffend", value="Khôi phục quyền chat đã lưu trước /deffend (Admin)", inline=False)
     embed.add_field(name="/destroy [target]", value="Xóa tin nhắn trùng lặp ≥70% theo kênh/danh mục chọn sẵn (Admin)", inline=False)
-    embed.add_field(name="/pac", value="Gửi thông báo role, tag @everyone (Admin)", inline=False)
-    embed.add_field(name="paccon @member <số tiền>", value=f"Cộng tiền {CURRENCY} (Admin)", inline=False)
-    embed.add_field(name="pac cf <số tiền>", value="Tung đồng xu (Heads mặc định)", inline=False)
-    embed.add_field(name="pac mine <số tiền>", value="Chơi Mines 3×3 với 3 quả mìn và nút Pac Out", inline=False)
-    embed.add_field(name="pac streamer", value="Xem số dư", inline=False)
-    embed.add_field(name="pac give @member <số tiền>", value="Chuyển tiền cho người khác", inline=False)
-    embed.add_field(name="/level", value="Xem level và XP hiện tại", inline=False)
+    embed.add_field(name="/pac", value="Gửi thông báo role kèm @everyone (Admin)", inline=False)
     embed.add_field(name="!unblacklist <ID>", value="Gỡ blacklist và ban (Chủ server)", inline=False)
     embed.add_field(name="!blacklist", value="Xem số ID đang bị blacklist", inline=False)
+    embed.add_field(name="pac help", value="Xem lệnh game PAC", inline=False)
     await ctx.send(embed=embed)
 
 @bot.command()
@@ -1467,6 +1004,573 @@ async def on_command_error(ctx: commands.Context, error: Exception):
     else:
         log.exception("Command error", exc_info=error)
         await ctx.send("❌ Đã xảy ra lỗi khi thực hiện lệnh.")
+
+# ============================================================
+# GAME PAC (gõ lệnh không cần "/")
+# ============================================================
+PAC_DB_PATH = os.getenv("PAC_DB", "pac_king.db")
+PAC_ADMINS = {int(x) for x in os.getenv("PAC_ADMINS", "").split(",") if x.strip().isdigit()}
+TZ = timezone(timedelta(hours=7))  # giờ Việt Nam
+CUR = "pacpacpac"
+MAX_BET = 150_000
+NO_PING = discord.AllowedMentions.none()
+
+ORES = [("🪨 Đá", 5, 45), ("⚫ Than", 15, 25), ("⛓️ Sắt", 35, 15),
+        ("🟡 Vàng", 90, 10), ("💎 Kim cương", 300, 4), ("🌟 Pac tinh thể", 1000, 1)]
+ANIMALS = {"🐝": (2, 40), "🐌": (3, 30), "🐇": (10, 17), "🦊": (30, 9),
+           "🐯": (150, 3.5), "🐉": (1000, 0.5)}
+RINGS = {1: ("Nhẫn cỏ", 100), 2: ("Nhẫn bạc", 1_000),
+         3: ("Nhẫn vàng", 10_000), 4: ("Nhẫn kim cương", 100_000)}
+
+# ---------------- DỮ LIỆU GAME ----------------
+pac_king = sqlite3.connect(PAC_DB_PATH, isolation_level=None)
+pac_king.executescript("""
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, cash INTEGER DEFAULT 0,
+  xp INTEGER DEFAULT 0, last_daily TEXT DEFAULT '', streak INTEGER DEFAULT 0,
+  spouse INTEGER DEFAULT 0, married_at TEXT DEFAULT '', ring INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS items(uid INTEGER, item TEXT, qty INTEGER, PRIMARY KEY(uid,item));
+CREATE TABLE IF NOT EXISTS guild_xp(gid INTEGER, uid INTEGER, xp INTEGER, PRIMARY KEY(gid,uid));
+CREATE TABLE IF NOT EXISTS level_off(channel INTEGER PRIMARY KEY);
+""")
+
+
+def user(uid):
+    pac_king.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
+    cur = pac_king.execute("SELECT * FROM users WHERE id=?", (uid,))
+    return dict(zip([c[0] for c in cur.description], cur.fetchone()))
+
+
+def add(uid, amount):
+    user(uid)
+    pac_king.execute("UPDATE users SET cash=cash+? WHERE id=?", (amount, uid))
+
+
+def take(uid, amount):
+    """Trừ tiền; trả về False nếu không đủ."""
+    user(uid)
+    return pac_king.execute("UPDATE users SET cash=cash-? WHERE id=? AND cash>=?",
+                          (amount, uid, amount)).rowcount == 1
+
+
+def level_of(xp):
+    """Cấp L -> L+1 cần 100 + 50*L XP."""
+    lv = 0
+    while xp >= 100 + 50 * lv:
+        xp -= 100 + 50 * lv
+        lv += 1
+    return lv, xp, 100 + 50 * lv
+
+
+# ---------------- NÚT BẤM ----------------
+class OwnerView(discord.ui.View):
+    def __init__(self, owner_id, timeout=60):
+        super().__init__(timeout=timeout)
+        self.owner_id = owner_id
+        self.message = None
+        self.done = False
+
+    async def interaction_check(self, i):
+        if i.user.id != self.owner_id:
+            await i.response.send_message("Nút này không phải của bạn!", ephemeral=True)
+            return False
+        return not self.done
+
+
+class Confirm(OwnerView):
+    def __init__(self, owner_id, on_yes):
+        super().__init__(owner_id)
+        self.on_yes = on_yes
+
+    @discord.ui.button(label="Đồng ý", style=discord.ButtonStyle.success)
+    async def yes(self, i, _):
+        self.done = True
+        self.stop()
+        await i.response.edit_message(content=self.on_yes(), view=None)
+
+    @discord.ui.button(label="Từ chối", style=discord.ButtonStyle.danger)
+    async def no(self, i, _):
+        self.done = True
+        self.stop()
+        await i.response.edit_message(content="❌ Đã từ chối.", view=None)
+
+    async def on_timeout(self):
+        if self.message and not self.done:
+            await self.message.edit(content="⌛ Hết thời gian.", view=None)
+
+
+def draw():
+    return random.choice("A 2 3 4 5 6 7 8 9 10 J Q K".split())
+
+
+def score(hand):
+    total = sum(11 if c == "A" else 10 if c in ("J", "Q", "K") else int(c) for c in hand)
+    aces = hand.count("A")
+    while total > 21 and aces:
+        total, aces = total - 10, aces - 1
+    return total
+
+
+class Blackjack(OwnerView):
+    def __init__(self, cog, uid, bet):
+        super().__init__(uid)
+        self.cog, self.bet = cog, bet
+        self.me, self.dealer = [draw(), draw()], [draw(), draw()]
+
+    def text(self, result=""):
+        dealer = (f"{' '.join(self.dealer)} ({score(self.dealer)})"
+                  if result else f"{self.dealer[0]} ❓")
+        return (f"🃏 Cược **{self.bet:,}**\nBạn: {' '.join(self.me)} ({score(self.me)})\n"
+                f"Nhà cái: {dealer}\n{result}")
+
+    def finish(self):
+        self.done = True
+        self.stop()
+        self.cog.playing.discard(self.owner_id)
+        mine = score(self.me)
+        natural = mine == 21 and len(self.me) == 2
+        dealer_natural = score(self.dealer) == 21 and len(self.dealer) == 2
+        if mine <= 21 and not natural:
+            while score(self.dealer) < 17:
+                self.dealer.append(draw())
+        theirs = score(self.dealer)
+        if mine > 21:
+            pay = 0
+        elif natural or dealer_natural:
+            pay = self.bet if natural and dealer_natural else int(self.bet * 2.5) if natural else 0
+        elif theirs > 21 or mine > theirs:
+            pay = self.bet * 2
+        elif mine == theirs:
+            pay = self.bet
+        else:
+            pay = 0
+        add(self.owner_id, pay)
+        net = pay - self.bet
+        word = "🎉 Thắng" if net > 0 else "🤝 Hòa" if net == 0 else "💸 Thua"
+        return self.text(f"**{word} {abs(net):,} {CUR}**")
+
+    @discord.ui.button(label="Rút", style=discord.ButtonStyle.primary)
+    async def hit(self, i, _):
+        self.me.append(draw())
+        if score(self.me) >= 21:
+            await i.response.edit_message(content=self.finish(), view=None)
+        else:
+            await i.response.edit_message(content=self.text(), view=self)
+
+    @discord.ui.button(label="Dằn", style=discord.ButtonStyle.secondary)
+    async def stand(self, i, _):
+        await i.response.edit_message(content=self.finish(), view=None)
+
+    async def on_timeout(self):
+        if not self.done:
+            content = self.finish()
+            if self.message:
+                await self.message.edit(content=content, view=None)
+
+
+class HighLow(OwnerView):
+    """Đoán lá sau cao/thấp hơn. 'pac out' hoặc nút Chốt để lấy tiền."""
+    def __init__(self, cog, uid, bet):
+        super().__init__(uid)
+        self.cog, self.bet, self.pot = cog, bet, bet
+        self.card = random.randint(2, 14)
+
+    @staticmethod
+    def name(n):
+        return {11: "J", 12: "Q", 13: "K", 14: "A"}.get(n, str(n))
+
+    def text(self, extra=""):
+        return (f"🔼🔽 Lá hiện tại: **{self.name(self.card)}**\nTiền đang giữ: "
+                f"**{self.pot:,} {CUR}** (gõ `pac out` để chốt)\n{extra}")
+
+    def cash_out(self):
+        self.done = True
+        self.stop()
+        self.cog.playing.discard(self.owner_id)
+        self.cog.hl.pop(self.owner_id, None)
+        add(self.owner_id, self.pot)
+        return f"💰 Đã chốt **{self.pot:,} {CUR}**."
+
+    async def guess(self, i, higher):
+        new = random.randint(2, 14)
+        if new == self.card:
+            msg = "Bằng nhau, giữ nguyên tiền."
+        elif (new > self.card) == higher:
+            # trả thưởng theo xác suất, nhà cái giữ 5%
+            wins = 14 - self.card if higher else self.card - 2
+            losses = 12 - wins
+            self.pot = int(self.pot * (1 + 0.95 * losses / wins))
+            msg = "✅ Đúng!"
+        else:
+            self.done = True
+            self.stop()
+            self.cog.playing.discard(self.owner_id)
+            self.cog.hl.pop(self.owner_id, None)
+            return await i.response.edit_message(
+                content=f"❌ Lá mới là **{self.name(new)}**. Mất {self.bet:,} {CUR}.", view=None)
+        self.card = new
+        if self.pot >= MAX_BET * 10:
+            return await i.response.edit_message(content=self.cash_out(), view=None)
+        await i.response.edit_message(content=self.text(msg), view=self)
+
+    @discord.ui.button(label="Cao hơn", emoji="🔼")
+    async def higher(self, i, _):
+        await self.guess(i, True)
+
+    @discord.ui.button(label="Thấp hơn", emoji="🔽")
+    async def lower(self, i, _):
+        await self.guess(i, False)
+
+    @discord.ui.button(label="Chốt", style=discord.ButtonStyle.success)
+    async def out(self, i, _):
+        await i.response.edit_message(content=self.cash_out(), view=None)
+
+    async def on_timeout(self):
+        if not self.done:
+            content = self.cash_out()
+            if self.message:
+                await self.message.edit(content=content, view=None)
+
+
+# ---------------- LỆNH GAME ----------------
+# Tin đúng cú pháp lệnh game (không chứa @everyone / @role)
+PAC_CMD = re.compile(
+    r"(?:pac(?:\s+(?:help|donate|balance|daily|mine|hunt|h|zoo|sell|shop|out|divorce|cf|coinflip|"
+    r"slots|s|bj|blackjack|hl|buy|streamer|level|lv|top))?"
+    r"(?:\s+(?:\d{1,13}|all|h|t|on|off|cash|level|<@!?\d+>)){0,2}"
+    r"|(?:paccon|xuanpac)\s+give\s+<@!?\d+>\s+\d{1,13})",
+    re.IGNORECASE
+)
+GAME_COOLDOWN = 5.0
+
+
+class Pac(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.cooldowns = {}  # XP chat
+        self.ready_at = {}  # uid -> lúc được dùng lệnh game tiếp
+        self.warned = {}    # uid -> đã nhắc chờ cho lượt nào
+        self.playing = set()  # người đang chơi bj/hl
+        self.hl = {}
+
+    def wait(self, uid, key, seconds):
+        now = time.monotonic()
+        left = self.cooldowns.get((uid, key), 0) - now
+        if left > 0:
+            return int(left) + 1
+        self.cooldowns[(uid, key)] = now + seconds
+        return 0
+
+    async def say(self, m, text, **kw):
+        return await m.channel.send(f"**{m.author.display_name}** | {text}",
+                                    allowed_mentions=NO_PING, **kw)
+
+    def target(self, m, arg):
+        found = re.fullmatch(r"<@!?(\d+)>", arg or "")
+        if not found:
+            return None
+        return discord.utils.get(m.mentions, id=int(found.group(1)))
+
+    async def bet_from(self, m, arg):
+        cash = user(m.author.id)["cash"]
+        if arg == "all":
+            bet = min(cash, MAX_BET)
+        elif arg.isdecimal():
+            bet = min(int(arg), MAX_BET)
+        else:
+            await self.say(m, "Nhập số tiền cược, ví dụ `100` hoặc `all`.")
+            return 0
+        if bet <= 0 or not take(m.author.id, bet):
+            await self.say(m, f"Bạn không đủ {CUR}!")
+            return 0
+        return bet
+
+    @commands.Cog.listener()
+    async def on_message(self, m):
+        if m.author.bot or not m.guild:
+            return
+        parts = m.content.split()
+        head = parts[0].lower() if parts else ""
+        if head not in ("pac", "paccon", "xuanpac"):
+            return await self.gain_xp(m)
+        uid = m.author.id
+        now = time.monotonic()
+        ready = self.ready_at.get(uid, 0)
+        if now < ready:
+            # Lệnh không có hiệu lực; chỉ nhắc 1 lần mỗi lượt chờ
+            if self.warned.get(uid) != ready:
+                self.warned[uid] = ready
+                left = ready - now
+                await self.say(m, f"⏱️ Vui lòng đợi, dùng tiếp được <t:{int(time.time() + left) + 1}:R>",
+                               delete_after=left)
+            return
+        self.ready_at[uid] = now + GAME_COOLDOWN
+        if head == "paccon":
+            return await self.give(m, parts[1:])
+        if head == "xuanpac":
+            return await self.xuanpac(m, parts[1:])
+        cmd = parts[1].lower() if len(parts) > 1 else "help"
+        args = [a.lower() for a in parts[2:]]
+        aliases = {"coinflip": "cf", "balance": "donate", "blackjack": "bj", "lv": "level",
+                   "h": "hunt", "s": "slots"}
+        handler = getattr(self, "c_" + aliases.get(cmd, cmd), None)
+        if handler:
+            await handler(m, args)
+
+    async def gain_xp(self, m):
+        if self.wait(m.author.id, "xp", 60):
+            return
+        xp = random.randint(10, 20)
+        old = level_of(user(m.author.id)["xp"])[0]
+        pac_king.execute("UPDATE users SET xp=xp+? WHERE id=?", (xp, m.author.id))
+        pac_king.execute("INSERT INTO guild_xp VALUES(?,?,?) ON CONFLICT(gid,uid) "
+                       "DO UPDATE SET xp=xp+excluded.xp", (m.guild.id, m.author.id, xp))
+        new = level_of(user(m.author.id)["xp"])[0]
+        off = pac_king.execute("SELECT 1 FROM level_off WHERE channel=?", (m.channel.id,)).fetchone()
+        if new > old and not off:
+            add(m.author.id, new * 100)
+            await self.say(m, f"🎉 Lên cấp **{new}**! Thưởng {new * 100:,} {CUR}.")
+        elif new > old:
+            add(m.author.id, new * 100)
+
+    # ----- tiền -----
+    async def c_help(self, m, args):
+        await self.say(m, "**Lệnh PAC**\n"
+            "`pac donate` xem tiền · `pac daily` · `pac mine`\n"
+            "`pac cf <tiền|all> [h|t]` · `pac slots <tiền>` · `pac bj <tiền>` · "
+            "`pac hl <tiền>` · `pac out`\n"
+            "`pac hunt` · `pac zoo` · `pac sell`\n"
+            "`pac shop` · `pac buy <số>` · `pac streamer @ai` · `pac divorce`\n"
+            "`pac level [@ai]` · `pac level on/off` · `pac top [cash|level]`\n"
+            "`paccon give @ai <tiền>` · `xuanpac give @ai <tiền>` (admin)")
+
+    async def c_donate(self, m, args):
+        await self.say(m, f"💵 Bạn có **{user(m.author.id)['cash']:,} {CUR}**.")
+
+    async def give(self, m, args):
+        who = self.target(m, args[1]) if len(args) == 3 and args[0].lower() == "give" else None
+        if not who or not args[2].isdecimal() or int(args[2]) <= 0:
+            return await self.say(m, "Cách dùng: `paccon give @người_nhận 500`")
+        if who.bot or who.id == m.author.id:
+            return await self.say(m, "Không thể cho bot hoặc chính mình.")
+        amount = int(args[2])
+        if amount > 10**12 or not take(m.author.id, amount):
+            return await self.say(m, f"Bạn không đủ {CUR}!")
+        add(who.id, amount)
+        await self.say(m, f"💳 Đã cho **{who.display_name}** {amount:,} {CUR}.")
+
+    async def xuanpac(self, m, args):
+        allowed = (m.author.id in PAC_ADMINS) if PAC_ADMINS else m.author.guild_permissions.administrator
+        if not allowed:
+            return await self.say(m, "⛔ Lệnh này chỉ admin dùng được.")
+        who = self.target(m, args[1]) if len(args) == 3 and args[0].lower() == "give" else None
+        if not who or not args[2].isdecimal():
+            return await self.say(m, "Cách dùng: `xuanpac give @ai 500`")
+        add(m.author.id, 5000)  # người GÕ LỆNH nhận 5000, đúng theo yêu cầu
+        await self.say(m, f"🎁 Bạn nhận **5,000 {CUR}**.")
+
+    async def c_daily(self, m, args):
+        u = user(m.author.id)
+        now = datetime.now(TZ)
+        today = now.date().isoformat()
+        if u["last_daily"] == today:
+            left = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), TZ) - now
+            h, rest = divmod(int(left.total_seconds()), 3600)
+            return await self.say(m, f"⏱️ Đã nhận rồi. Quay lại sau {h}h {rest // 60}m.")
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        streak = u["streak"] + 1 if u["last_daily"] == yesterday else 1
+        reward = 500 + min(streak, 30) * 50
+        pac_king.execute("UPDATE users SET last_daily=?, streak=?, cash=cash+? WHERE id=?",
+                       (today, streak, reward, m.author.id))
+        text = f"📅 Nhận **{reward:,} {CUR}** · chuỗi {streak} ngày."
+        if u["spouse"]:
+            bonus = 100 * u["ring"]
+            add(m.author.id, bonus)
+            add(u["spouse"], bonus)
+            text += f"\n💞 Thưởng streamer: +{bonus} cho cả hai."
+        await self.say(m, text)
+
+    # ----- kiếm tiền -----
+    async def c_mine(self, m, args):
+        name, value, _ = random.choices(ORES, weights=[o[2] for o in ORES])[0]
+        add(m.author.id, value)
+        await self.say(m, f"⛏️ Đào được {name}! +{value:,} {CUR}")
+
+    async def c_hunt(self, m, args):
+        if not take(m.author.id, 5):
+            return await self.say(m, f"Cần 5 {CUR} để đi săn.")
+        animal = random.choices(list(ANIMALS), weights=[v[1] for v in ANIMALS.values()])[0]
+        pac_king.execute("INSERT INTO items VALUES(?,?,1) ON CONFLICT(uid,item) DO UPDATE SET qty=qty+1",
+                       (m.author.id, animal))
+        await self.say(m, f"🏹 Bạn bắt được {animal}!")
+
+    async def c_zoo(self, m, args):
+        rows = pac_king.execute("SELECT item, qty FROM items WHERE uid=?", (m.author.id,)).fetchall()
+        await self.say(m, "🦁 " + ("  ".join(f"{i}×{q}" for i, q in rows) or "Vườn thú trống."))
+
+    async def c_sell(self, m, args):
+        rows = pac_king.execute("SELECT item, qty FROM items WHERE uid=?", (m.author.id,)).fetchall()
+        total = sum(ANIMALS[i][0] * q for i, q in rows)
+        pac_king.execute("DELETE FROM items WHERE uid=?", (m.author.id,))
+        add(m.author.id, total)
+        await self.say(m, f"💰 Bán hết thú được {total:,} {CUR}.")
+
+    # ----- cờ bạc bằng tiền ảo -----
+    async def c_cf(self, m, args):
+        bet = await self.bet_from(m, args[0] if args else "")
+        if not bet:
+            return
+        pick = "t" if len(args) > 1 and args[1].startswith("t") else "h"
+        result = random.choice("ht")
+        if pick == result:
+            add(m.author.id, bet * 2)
+        face = "ngửa (h)" if result == "h" else "sấp (t)"
+        await self.say(m, f"🪙 Cược {bet:,}, ra **{face}**: " +
+                       (f"thắng {bet * 2:,} {CUR}!" if pick == result else "mất hết :c"))
+
+    async def c_slots(self, m, args):
+        bet = await self.bet_from(m, args[0] if args else "")
+        if not bet:
+            return
+        icons = {"🍒": 4, "🍋": 6, "🔔": 10, "⭐": 20, "💎": 50}
+        reel = random.choices(list(icons), weights=[40, 30, 17, 9, 4], k=3)
+        if len(set(reel)) == 1:
+            pay = bet * icons[reel[0]]
+        elif len(set(reel)) == 2:
+            pay = int(bet * 0.8)
+        else:
+            pay = 0
+        add(m.author.id, pay)
+        await self.say(m, f"🎰 [ {' '.join(reel)} ] cược {bet:,}, nhận {pay:,} {CUR}")
+
+    async def c_bj(self, m, args):
+        if m.author.id in self.playing:
+            return await self.say(m, "Hãy chơi xong ván đang mở đã.")
+        bet = await self.bet_from(m, args[0] if args else "")
+        if not bet:
+            return
+        self.playing.add(m.author.id)
+        view = Blackjack(self, m.author.id, bet)
+        if score(view.me) == 21:
+            return await self.say(m, view.finish())
+        view.message = await self.say(m, view.text(), view=view)
+
+    async def c_hl(self, m, args):
+        if m.author.id in self.playing:
+            return await self.say(m, "Hãy chơi xong ván đang mở đã.")
+        bet = await self.bet_from(m, args[0] if args else "")
+        if not bet:
+            return
+        self.playing.add(m.author.id)
+        view = self.hl[m.author.id] = HighLow(self, m.author.id, bet)
+        view.message = await self.say(m, view.text(), view=view)
+
+    async def c_out(self, m, args):
+        view = self.hl.get(m.author.id)
+        if not view or view.done:
+            return await self.say(m, "Bạn không có ván `pac hl` nào.")
+        text = view.cash_out()
+        if view.message:
+            await view.message.edit(content=text, view=None)
+        await self.say(m, text)
+
+    # ----- hôn nhân -----
+    async def c_shop(self, m, args):
+        await self.say(m, "💍 **Cửa hàng** (`pac buy <số>`)\n" + "\n".join(
+            f"`{k}` {n}: {p:,} {CUR}" for k, (n, p) in RINGS.items()))
+
+    async def c_buy(self, m, args):
+        key = int(args[0]) if args and args[0] in {str(k) for k in RINGS} else 0
+        if not key:
+            return await self.say(m, "Dùng `pac shop` để xem mã nhẫn.")
+        if user(m.author.id)["ring"] >= key:
+            return await self.say(m, "Bạn đã có nhẫn bằng hoặc xịn hơn.")
+        if not take(m.author.id, RINGS[key][1]):
+            return await self.say(m, f"Bạn không đủ {CUR}!")
+        pac_king.execute("UPDATE users SET ring=? WHERE id=?", (key, m.author.id))
+        await self.say(m, f"💍 Đã mua {RINGS[key][0]}.")
+
+    async def c_streamer(self, m, args):
+        u = user(m.author.id)
+        if not args:
+            if not u["spouse"]:
+                return await self.say(m, "Bạn đang độc thân. Dùng `pac streamer @ai`.")
+            return await self.say(m, f"💞 Bạn đã cưới <@{u['spouse']}> từ {u['married_at']} "
+                                     f"với {RINGS[u['ring']][0]}.")
+        who = self.target(m, args[0])
+        if not who or who.bot or who.id == m.author.id:
+            return await self.say(m, "Hãy tag một người khác (không phải bot).")
+        if u["spouse"] or user(who.id)["spouse"]:
+            return await self.say(m, "Một trong hai đã kết hôn rồi!")
+        if not u["ring"]:
+            return await self.say(m, "Bạn cần mua nhẫn trước: `pac shop`.")
+
+        def accept():
+            a, b = user(m.author.id), user(who.id)
+            if a["spouse"] or b["spouse"] or not a["ring"]:
+                return "Không thể kết hôn nữa."
+            today = datetime.now(TZ).date().isoformat()
+            for me, other in ((m.author.id, who.id), (who.id, m.author.id)):
+                pac_king.execute("UPDATE users SET spouse=?, married_at=?, ring=? WHERE id=?",
+                               (other, today, a["ring"], me))
+            return f"💒 {m.author.mention} và {who.mention} đã kết hôn! 🎉"
+
+        view = Confirm(who.id, accept)
+        view.message = await m.channel.send(
+            f"💍 {who.mention}, {m.author.mention} muốn cưới bạn. Đồng ý không?", view=view)
+
+    async def c_divorce(self, m, args):
+        spouse = user(m.author.id)["spouse"]
+        if not spouse:
+            return await self.say(m, "Bạn chưa kết hôn.")
+
+        def split():
+            if user(m.author.id)["spouse"] != spouse:
+                return "Không có gì để hủy."
+            pac_king.execute("UPDATE users SET spouse=0, married_at='', ring=0 WHERE id IN(?,?)",
+                           (m.author.id, spouse))
+            return "💔 Đã ly hôn. Nhẫn đã mất."
+
+        view = Confirm(m.author.id, split)
+        view.message = await self.say(m, "Bạn chắc chắn muốn ly hôn?", view=view)
+
+    # ----- cấp độ -----
+    async def c_level(self, m, args):
+        if args and args[0] in ("on", "off"):
+            if not m.author.guild_permissions.manage_channels:
+                return await self.say(m, "Cần quyền Quản lý kênh.")
+            sql = ("DELETE FROM level_off WHERE channel=?" if args[0] == "on"
+                   else "INSERT OR IGNORE INTO level_off VALUES(?)")
+            pac_king.execute(sql, (m.channel.id,))
+            return await self.say(m, f"Thông báo lên cấp ở kênh này: **{args[0]}**.")
+        who = (self.target(m, args[0]) if args else None) or m.author
+        xp = user(who.id)["xp"]
+        lv, cur, need = level_of(xp)
+        row = pac_king.execute("SELECT xp FROM guild_xp WHERE gid=? AND uid=?",
+                             (m.guild.id, who.id)).fetchone()
+        sxp = row[0] if row else 0
+        rank = pac_king.execute("SELECT COUNT(*)+1 FROM users WHERE xp>?", (xp,)).fetchone()[0]
+        filled = cur * 10 // need
+        e = discord.Embed(title=f"Cấp độ của {who.display_name}", color=0xF5A9C6)
+        e.set_thumbnail(url=who.display_avatar.url)
+        e.add_field(name=f"Toàn cầu: cấp {lv} (hạng #{rank})",
+                    value=f"{'▰' * filled}{'▱' * (10 - filled)} {cur}/{need} XP", inline=False)
+        e.add_field(name="Trong server", value=f"Cấp {level_of(sxp)[0]} · {sxp:,} XP")
+        await m.channel.send(embed=e)
+
+    async def c_top(self, m, args):
+        if args and args[0] == "level":
+            rows = pac_king.execute("SELECT uid, xp FROM guild_xp WHERE gid=? ORDER BY xp DESC LIMIT 10",
+                                  (m.guild.id,)).fetchall()
+            lines = [f"{n}. <@{u}>: cấp {level_of(x)[0]}" for n, (u, x) in enumerate(rows, 1)]
+        else:
+            rows = pac_king.execute("SELECT id, cash FROM users ORDER BY cash DESC LIMIT 10").fetchall()
+            lines = [f"{n}. <@{u}>: {c:,}" for n, (u, c) in enumerate(rows, 1)]
+        await self.say(m, "🏆 Bảng xếp hạng\n" + ("\n".join(lines) or "Chưa có ai."))
+
+
+@bot.event
+async def setup_hook():
+    await bot.add_cog(Pac(bot))
 
 # ---------- STARTUP ----------
 @bot.event
