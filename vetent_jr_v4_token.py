@@ -1140,11 +1140,23 @@ class Blackjack(OwnerView):
         self.cog, self.bet = cog, bet
         self.me, self.dealer = [draw(), draw()], [draw(), draw()]
 
-    def text(self, result=""):
-        dealer = (f"{' '.join(self.dealer)} ({score(self.dealer)})"
-                  if result else f"{self.dealer[0]} ❓")
-        return (f"🃏 Cược **{self.bet:,}**\nBạn: {' '.join(self.me)} ({score(self.me)})\n"
-                f"Nhà cái: {dealer}\n{result}")
+    @staticmethod
+    def cards(hand):
+        return "  ".join(f"`{card}`" for card in hand)
+
+    def embed(self, result=None):
+        e = discord.Embed(
+            title="🃏 PAC BLACKJACK",
+            description=f"**{self.cog.bot.get_user(self.owner_id).display_name if self.cog.bot.get_user(self.owner_id) else 'Người chơi'}** cược **{self.bet:,} {CUR}**",
+            color=discord.Color.green() if result and result.startswith("🎉") else discord.Color.red() if result and result.startswith("💸") else discord.Color.blue()
+        )
+        dealer_cards = self.cards(self.dealer) if result else f"`{self.dealer[0]}`  `🂠`"
+        dealer_score = f" ({score(self.dealer)})" if result else " (??)"
+        e.add_field(name=f"Dealer{dealer_score}", value=dealer_cards, inline=True)
+        e.add_field(name=f"{self.cog.bot.get_user(self.owner_id).display_name if self.cog.bot.get_user(self.owner_id) else 'Bạn'} [{score(self.me)}]", value=self.cards(self.me), inline=True)
+        e.add_field(name="Trạng thái", value=result or "🎲 Đang chơi — chọn **Rút** hoặc **Dằn**.", inline=False)
+        e.set_footer(text="VETENT JR • PAC Blackjack")
+        return e
 
     def finish(self):
         self.done = True
@@ -1170,25 +1182,25 @@ class Blackjack(OwnerView):
         add(self.owner_id, pay)
         net = pay - self.bet
         word = "🎉 Thắng" if net > 0 else "🤝 Hòa" if net == 0 else "💸 Thua"
-        return self.text(f"**{word} {abs(net):,} {CUR}**")
+        return self.embed(f"{word} **{abs(net):,} {CUR}**")
 
-    @discord.ui.button(label="Rút", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Rút", emoji="👊", style=discord.ButtonStyle.primary)
     async def hit(self, i, _):
         self.me.append(draw())
         if score(self.me) >= 21:
-            await i.response.edit_message(content=self.finish(), view=None)
+            await i.response.edit_message(embed=self.finish(), view=None)
         else:
-            await i.response.edit_message(content=self.text(), view=self)
+            await i.response.edit_message(embed=self.embed(), view=self)
 
-    @discord.ui.button(label="Dằn", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Dằn", emoji="🛑", style=discord.ButtonStyle.secondary)
     async def stand(self, i, _):
-        await i.response.edit_message(content=self.finish(), view=None)
+        await i.response.edit_message(embed=self.finish(), view=None)
 
     async def on_timeout(self):
         if not self.done:
-            content = self.finish()
+            embed = self.finish()
             if self.message:
-                await self.message.edit(content=content, view=None)
+                await self.message.edit(embed=embed, view=None)
 
 
 class HighLow(OwnerView):
@@ -1256,23 +1268,60 @@ class HighLow(OwnerView):
 
 
 class Mines(OwnerView):
-    """Lưới 3x3. Mở ô an toàn để tăng hệ số, 'pac out' hoặc nút Rút để lấy tiền."""
+    """Lưới 3x3 theo phong cách PAC Mines."""
     def __init__(self, cog, uid, bet, bombs):
         super().__init__(uid, timeout=120)
         self.cog, self.bet, self.mult = cog, bet, 1.0
         self.bombs = set(random.sample(range(9), bombs))
         self.opened = set()
+        self.cells = []
         for n in range(9):
-            b = discord.ui.Button(label="❔", row=n // 3)
+            b = discord.ui.Button(label="?", style=discord.ButtonStyle.secondary, row=n // 3)
             b.callback = self.picker(n, b)
+            self.cells.append(b)
             self.add_item(b)
-        out = discord.ui.Button(label="Rút tiền", style=discord.ButtonStyle.success, row=3)
+        out = discord.ui.Button(label="Cash Out", emoji="💵", style=discord.ButtonStyle.success, row=3)
         out.callback = self.out
         self.add_item(out)
+        self.out_button = out
 
-    def text(self, extra=""):
-        return (f"💣 Cược **{self.bet:,}** · {len(self.bombs)} mìn\n"
-                f"x{self.mult:.2f} = **{int(self.bet * self.mult):,} {CUR}**\n{extra}")
+    def embed(self, state="playing", result=""):
+        color = discord.Color.blue() if state == "playing" else discord.Color.green() if state == "won" else discord.Color.red()
+        title = "💣 PAC MINES"
+        if state == "won":
+            title = "💎 PAC MINES — CASHED OUT!"
+        elif state == "lost":
+            title = "💥 PAC MINES — TOUCHED A MINE!"
+        e = discord.Embed(title=title, color=color)
+        if state == "playing" and len(self.opened) < 9-len(self.bombs):
+            next_value = int(self.bet * self.mult * (9-len(self.opened))/(9-len(self.opened)-len(self.bombs)))
+            e.description = (
+                f"**Cược:** `{self.bet:,}`　 **Mìn:** `{len(self.bombs)}`\n"
+                f"**Cash Out:** `{int(self.bet * self.mult):,}` (`{self.mult:.2f}x`)\n"
+                f"**Next:** `{next_value:,}`"
+            )
+        else:
+            e.description = (
+                f"**Cược:** `{self.bet:,}`　 **Mìn:** `{len(self.bombs)}`\n"
+                f"**Winnings:** `{int(self.bet * self.mult):,}` (`{self.mult:.2f}x`)"
+            )
+        if result:
+            e.description += f"\n\n{result}"
+        # A compact 3x3 grid; Discord embeds cannot physically arrange buttons,
+        # so the interactive button grid below provides the same layout.
+        e.set_footer(text="VETENT JR • PAC Economy")
+        return e
+
+    def reveal_board(self, hit=None):
+        for n, button in enumerate(self.cells):
+            button.disabled = True
+            if n in self.bombs:
+                button.label = "💥" if n == hit else "💣"
+                button.style = discord.ButtonStyle.danger if n == hit else discord.ButtonStyle.secondary
+            else:
+                button.label = "💎"
+                button.style = discord.ButtonStyle.success if n in self.opened or self.done else discord.ButtonStyle.secondary
+        self.out_button.disabled = True
 
     def close(self):
         self.done = True
@@ -1284,7 +1333,8 @@ class Mines(OwnerView):
         self.close()
         pay = int(self.bet * self.mult)
         add(self.owner_id, pay)
-        return f"💰 Đã rút **{pay:,} {CUR}**."
+        self.reveal_board()
+        return self.embed("won", f"💎 Đã rút thành công **{pay:,} {CUR}**!")
 
     def picker(self, n, button):
         async def pick(i):
@@ -1292,26 +1342,26 @@ class Mines(OwnerView):
                 return
             if n in self.bombs:
                 self.close()
-                return await i.response.edit_message(
-                    content=f"💥 Trúng mìn! Mất {self.bet:,} {CUR}.", view=None)
+                self.reveal_board(hit=n)
+                return await i.response.edit_message(embed=self.embed("lost", f"💥 Bạn chạm phải mìn và mất **{self.bet:,} {CUR}**."), view=self)
             left = 9 - len(self.opened)
             self.mult *= left / (left - len(self.bombs)) * (1 if self.opened else 0.95)
             self.opened.add(n)
             button.label, button.disabled = "💎", True
             if len(self.opened) == 9 - len(self.bombs):
-                return await i.response.edit_message(content=self.cash_out(), view=None)
-            await i.response.edit_message(content=self.text(), view=self)
+                return await i.response.edit_message(embed=self.cash_out(), view=self)
+            await i.response.edit_message(embed=self.embed(), view=self)
         return pick
 
     async def out(self, i):
         if not self.done:
-            await i.response.edit_message(content=self.cash_out(), view=None)
+            await i.response.edit_message(embed=self.cash_out(), view=self)
 
     async def on_timeout(self):
         if not self.done:
-            content = self.cash_out()
+            embed = self.cash_out()
             if self.message:
-                await self.message.edit(content=content, view=None)
+                await self.message.edit(embed=embed, view=self)
 
 
 # ---------------- LỆNH GAME ----------------
@@ -1392,9 +1442,8 @@ class Pac(commands.Cog):
             await handler(m, args)
 
     async def gain_xp(self, m):
-        if self.wait(m.author.id, "xp", 60):
-            return
-        xp = random.randint(10, 20)
+        # Mỗi tin nhắn hợp lệ trong server cộng đúng 2 XP.
+        xp = 2
         old = level_of(user(m.author.id)["xp"])[0]
         pac_king.execute("UPDATE users SET xp=xp+? WHERE id=?", (xp, m.author.id))
         pac_king.execute("INSERT INTO guild_xp VALUES(?,?,?) ON CONFLICT(gid,uid) "
@@ -1477,7 +1526,7 @@ class Pac(commands.Cog):
                 return
             self.playing.add(m.author.id)
             view = self.hl[m.author.id] = Mines(self, m.author.id, bet, int(bombs))
-            view.message = await self.say(m, view.text(), view=view)
+            view.message = await m.channel.send(embed=view.embed(), view=view, allowed_mentions=NO_PING)
             return
         name, value, _ = random.choices(ORES, weights=[o[2] for o in ORES])[0]
         add(m.author.id, value)
@@ -1511,9 +1560,20 @@ class Pac(commands.Cog):
         result = random.choice("ht")
         if pick == result:
             add(m.author.id, bet * 2)
-        face = "ngửa (h)" if result == "h" else "sấp (t)"
-        await self.say(m, f"🪙 Cược {bet:,}, ra **{face}**: " +
-                       (f"thắng {bet * 2:,} {CUR}!" if pick == result else "mất hết :c"))
+        face = "🪙" if result == "h" else "🥇"
+        chosen = "ngửa" if pick == "h" else "sấp"
+        if pick == result:
+            await m.channel.send(
+                f"**{m.author.display_name}** đã cược 💵 **{bet:,} {CUR}** và chọn **{chosen}**\n"
+                f"Đồng xu đang xoay... {face} và bạn thắng 💵 **{bet * 2:,} {CUR}!!**",
+                allowed_mentions=NO_PING
+            )
+        else:
+            await m.channel.send(
+                f"**{m.author.display_name}** đã cược 💵 **{bet:,} {CUR}** và chọn **{chosen}**\n"
+                f"Đồng xu đang xoay... {face} và bạn đã mất toàn bộ... :c",
+                allowed_mentions=NO_PING
+            )
 
     async def c_slots(self, m, args):
         bet = await self.bet_from(m, args[0] if args else "")
@@ -1539,8 +1599,8 @@ class Pac(commands.Cog):
         self.playing.add(m.author.id)
         view = Blackjack(self, m.author.id, bet)
         if score(view.me) == 21:
-            return await self.say(m, view.finish())
-        view.message = await self.say(m, view.text(), view=view)
+            return await m.channel.send(embed=view.finish(), allowed_mentions=NO_PING)
+        view.message = await m.channel.send(embed=view.embed(), view=view, allowed_mentions=NO_PING)
 
     async def c_hl(self, m, args):
         if m.author.id in self.playing:
@@ -1556,10 +1616,14 @@ class Pac(commands.Cog):
         view = self.hl.get(m.author.id)
         if not view or view.done:
             return await self.say(m, "Bạn không có ván `pac mine` hay `pac hl` nào.")
-        text = view.cash_out()
+        result = view.cash_out()
         if view.message:
-            await view.message.edit(content=text, view=None)
-        await self.say(m, text)
+            if isinstance(result, discord.Embed):
+                await view.message.edit(embed=result, view=view)
+            else:
+                await view.message.edit(content=result, view=None)
+        if isinstance(result, str):
+            await self.say(m, result)
 
     # ----- hôn nhân -----
     async def c_shop(self, m, args):
