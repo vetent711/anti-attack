@@ -1,0 +1,59 @@
+# VETENT JR Advanced AI
+
+Discord bot Python, Gemini 3.5 Flash, adaptive SQLite memory, Google Search grounding, YouTube Data API v3, self-review and the VETENT JR security/PAC modules.
+
+## Files
+- `VETENT_JR_ADVANCED_AI.py` — main bot; security/PAC code plus the Gemini AI, memory and self-review.
+- `requirements.txt` — Python dependencies.
+- `render.yaml` — Render Blueprint configuration.
+- `.gitignore` — excludes secrets and local databases.
+
+## Render environment variables
+Required:
+- `DISCORD_TOKEN` — Discord bot token.
+- `GEMINI_API_KEY` — key from Google AI Studio / Gemini API.
+- `YOUTUBE_API_KEY` — YouTube Data API v3 key (needed for YouTube search).
+
+Recommended:
+- `GEMINI_MODEL=gemini-3.5-flash`
+- `AI_GOOGLE_SEARCH_ENABLED=true`
+- `AI_OWNER_USERNAME=vetent_tbao711`
+- `AI_OWNER_ID=<Discord numeric user ID>` — strongly recommended; use the numeric ID of the owner.
+- `DATABASE_PATH=vetent_jr.sqlite3`
+- `PAC_DB=pac_king.db` — PAC game database; put it on the same persistent disk.
+
+Optional:
+- `AI_SELF_CHECK=true` — second review pass for hard questions (uses one more API call).
+
+Never put real API keys or bot tokens in GitHub. Add them only in Render → Environment.
+
+## Discord Developer Portal
+Enable **Message Content Intent** and **Server Members Intent** for the bot. Ensure the bot has View Channels, Send Messages, Read Message History, Embed Links, Manage Messages, Ban Members and the moderation permissions needed by the preserved security modules. Invite it with the required scopes `bot` and `applications.commands`.
+
+## Deploy
+1. Create a GitHub repository and upload the four files.
+2. In Render, choose **New → Blueprint** and connect that repository, or create a Web Service with build command `pip install -r requirements.txt` and start command `python VETENT_JR_ADVANCED_AI.py`.
+3. Add the three required secrets in Render Environment.
+4. Deploy and inspect Logs. The bot syncs slash commands on startup.
+
+## How it behaves
+- Responds when a message contains `vetent`, starts with `ai `, mentions the bot, or replies to a bot message.
+- Reads up to 3 attached images (PNG/JPEG/WebP, 4 MB each).
+- `!aimemory`, `!aiforget <id|all>`, `!aifeedback <text>` manage memory and feedback. Memory is per user per server.
+- Owner recognition uses `AI_OWNER_ID` when set; username fallback remains `vetent_tbao711`.
+- Learns explicit preferences/corrections and keeps relevant per-user memories in SQLite.
+- Google Search grounding is enabled by default. If the model/project rejects grounding configuration, the code retries the request without grounding so ordinary chat can still work.
+- YouTube lookup runs when the user explicitly asks for YouTube/video search. It returns public video metadata and links; it does not claim to watch or understand the full video.
+- Owner-only `/vetent_ai_review` reviews source code, recent diagnostics and feedback, then proposes improvements. It never overwrites the live source automatically.
+- `!aiclear` clears temporary in-process chat history; long-term adaptive memories remain.
+
+## Important hosting notes
+- Render Free web services can spin down after inactivity and do not provide a persistent disk. The bot may therefore not be continuously online, and SQLite memories may be lost after a redeploy/restart. For durable memory, attach a persistent disk and set `DATABASE_PATH` to a path under its mount (for example `/var/data/vetent_jr.sqlite3`), or migrate the database to a managed PostgreSQL service.
+- Google Gemini API quota/model availability and YouTube API quota are controlled by Google and can change. YouTube Data API search requests consume quota; do not trigger searches unnecessarily.
+- Self-improvement is deliberately review-and-propose, not autonomous source rewriting. Review generated patches and test them before deploying.
+
+## Moderation rules
+- Ban for spam: 5 messages at least 65% similar within 5 seconds (`SIMILAR_SPAM_COUNT`, `SPAM_SIMILARITY_THRESHOLD`, `SIMILAR_SPAM_WINDOW`).
+- Long messages are not banned or deleted. Lag characters still are.
+- Members chatting with the AI are not banned; repeated copies are only deleted. Mass mentions are not exempt.
+- `/destroy [target]` deletes messages at least 75% similar to another one, keeps one copy and all pinned messages.
