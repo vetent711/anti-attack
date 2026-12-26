@@ -34,3 +34,7 @@ services:
         value: "true"
       - key: PAC_DB
         value: pac_king.db
+      - key: GEMINI_TTS_MODEL
+        value: gemini-3.8-flash-tts
+      - key: GEMINI_TTS_VOICE
+        value: Kore
