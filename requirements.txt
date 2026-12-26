@@ -1,9 +1,10 @@
 discord.py[voice]==2.7.1
+# QUAN TRỌNG: davey 0.2 làm bot câm với discord.py 2.7.1. Đừng bỏ dòng này.
+davey>=0.1.7,<0.2
 discord-ext-voice-recv==0.5.2a179
 PyNaCl>=1.5.0,<1.6
 aiohttp>=3.9,<4
 Flask>=3.0,<4
 python-dotenv>=1.0,<2
-yt-dlp>=2024.10.22
 imageio-ffmpeg>=0.5.1
 audioop-lts>=0.2.1; python_version >= "3.13"
