@@ -1,0 +1,183 @@
+import asyncio
+import logging
+import struct
+import threading
+import time
+
+import discord
+import voice_recv_dave
+from discord.ext import commands, voice_recv
+
+log = logging.getLogger("VETENT-JR.ear")
+
+SILENCE_END = 1.0                    # ngừng gửi gói bao lâu thì coi là hết câu
+MIN_PACKETS, MAX_PACKETS = 40, 500   # mỗi gói 20ms: 0,8 đến 10 giây
+USER_GAP, PER_MINUTE = 6.0, 12       # tiết kiệm quota Gemini
+OPUS_SILENCE = b"\xf8\xff\xfe"
+
+NOTICE = ("🎙️ **VETENT đang nghe phòng này.** Câu nói của mọi người được gửi tới Google Gemini "
+          "để nhận dạng, không lưu file ghi âm. Không đồng ý thì rời phòng hoặc gõ `!listen off`.")
+
+
+def _crc_table():
+    table = []
+    for n in range(256):
+        value = n << 24
+        for _ in range(8):
+            value = ((value << 1) ^ 0x04C11DB7 if value & 0x80000000 else value << 1) & 0xFFFFFFFF
+        table.append(value)
+    return table
+
+
+CRC_TABLE = _crc_table()
+
+
+def _ogg_page(packet, flags, granule, sequence):
+    lacing = b"\xff" * (len(packet) // 255) + bytes([len(packet) % 255])
+    header = struct.pack("<4sBBqIIIB", b"OggS", 0, flags, granule, 1, sequence, 0, len(lacing))
+    page = bytearray(header + lacing + packet)
+    crc = 0
+    for byte in page:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ CRC_TABLE[(crc >> 24) ^ byte]
+    page[22:26] = struct.pack("<I", crc)
+    return bytes(page)
+
+
+def to_ogg(packets):
+    """Đóng các gói Opus 48kHz (20ms) thành file Ogg."""
+    head = struct.pack("<8sBBHIhB", b"OpusHead", 1, 2, 312, 48000, 0, 0)
+    tags = struct.pack("<8sI6sI", b"OpusTags", 6, b"vetent", 0)
+    pages = [_ogg_page(head, 2, 0, 0), _ogg_page(tags, 0, 0, 1)]
+    for index, packet in enumerate(packets):
+        flags = 4 if index == len(packets) - 1 else 0
+        pages.append(_ogg_page(packet, flags, (index + 1) * 960, index + 2))
+    return b"".join(pages)
+
+
+class SpeechSink(voice_recv.AudioSink):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.buffers = {}  # user_id -> [danh sách gói, lúc nhận gói cuối]
+
+    def wants_opus(self):
+        return True
+
+    def write(self, user, data):
+        if user is None or user.bot or not data.opus or data.opus == OPUS_SILENCE:
+            return
+        with self.lock:
+            item = self.buffers.setdefault(user.id, [[], 0.0])
+            if len(item[0]) < MAX_PACKETS:
+                item[0].append(bytes(data.opus))
+            item[1] = time.monotonic()
+
+    def finished(self):
+        now = time.monotonic()
+        done = []
+        with self.lock:
+            for user_id, (packets, last) in list(self.buffers.items()):
+                if now - last >= SILENCE_END or len(packets) >= MAX_PACKETS:
+                    del self.buffers[user_id]
+                    if len(packets) >= MIN_PACKETS:
+                        done.append((user_id, packets))
+        return done
+
+    def cleanup(self):
+        with self.lock:
+            self.buffers.clear()
+
+
+class VetentEar(commands.Cog):
+    client_class = voice_recv.VoiceRecvClient
+
+    def __init__(self, bot, on_speech):
+        self.bot = bot
+        self.on_speech = on_speech  # async (guild_id, user_id, ogg_bytes)
+        self.workers = {}
+        self.running = set()
+        self.last_sent = {}
+        self.sent_times = []
+
+    def allowed(self, guild_id, user_id):
+        now = time.monotonic()
+        self.sent_times = [t for t in self.sent_times if now - t < 60]
+        if (len(self.sent_times) >= PER_MINUTE
+                or now - self.last_sent.get((guild_id, user_id), -USER_GAP) < USER_GAP):
+            return False
+        self.last_sent[(guild_id, user_id)] = now
+        self.sent_times.append(now)
+        return True
+
+    async def pump(self, guild_id, voice, sink):
+        while voice.is_connected() and voice.is_listening():
+            await asyncio.sleep(0.3)
+            for user_id, packets in sink.finished():
+                if not self.allowed(guild_id, user_id):
+                    continue
+                task = asyncio.create_task(self.on_speech(guild_id, user_id, to_ogg(packets)))
+                self.running.add(task)
+                task.add_done_callback(self._done)
+
+    def _done(self, task):
+        self.running.discard(task)
+        if not task.cancelled() and task.exception():
+            log.error("Speech handling failed", exc_info=task.exception())
+
+    def stop_guild(self, guild):
+        task = self.workers.pop(guild.id, None)
+        if task:
+            task.cancel()
+        voice = guild.voice_client
+        if voice and getattr(voice, "is_listening", None) and voice.is_listening():
+            voice.stop_listening()
+
+    async def cog_unload(self):
+        for task in list(self.workers.values()):
+            task.cancel()
+
+    @commands.command(name="listen")
+    @commands.guild_only()
+    async def listen_cmd(self, ctx, mode: str = ""):
+        if mode not in ("on", "off"):
+            return await ctx.send("Dùng `!listen on` hoặc `!listen off`.")
+        voice = ctx.guild.voice_client
+        if ctx.author.voice is None:
+            return await ctx.send("Bạn vào phòng voice trước đã.")
+        if voice and ctx.author.voice.channel != voice.channel:
+            return await ctx.send("Bạn cần ở cùng phòng voice với mình.")
+        if mode == "off":
+            self.stop_guild(ctx.guild)
+            return await ctx.send("🔇 Đã ngừng nghe.")
+        core = self.bot.get_cog("VetentVoice")
+        voice = await core.join(ctx.author, ctx.channel)
+        if not voice:
+            return
+        if voice.is_listening():
+            return await ctx.send("Mình đang nghe rồi.")
+        await ctx.send(NOTICE)  # báo trước khi bắt đầu nhận âm thanh
+        sink = SpeechSink()
+        await voice_recv_dave.listen(voice, sink)
+        self.workers[ctx.guild.id] = asyncio.create_task(self.pump(ctx.guild.id, voice, sink))
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        voice = member.guild.voice_client
+        if member.id == getattr(self.bot.user, "id", None) and after.channel is None:
+            task = self.workers.pop(member.guild.id, None)
+            if task:
+                task.cancel()
+            return
+        if (member.bot or not voice or member.guild.id not in self.workers
+                or after.channel != voice.channel or before.channel == voice.channel):
+            return
+        try:
+            await voice.channel.send(f"{member.display_name}: {NOTICE}",
+                                     allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.warning("Could not send listening notice")
+
+
+async def setup(bot, on_speech):
+    voice_recv_dave.install()
+    await bot.add_cog(VetentEar(bot, on_speech))
