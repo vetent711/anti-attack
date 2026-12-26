@@ -57,3 +57,11 @@ Enable **Message Content Intent** and **Server Members Intent** for the bot. Ens
 - Long messages are not banned or deleted. Lag characters still are.
 - Members chatting with the AI are not banned; repeated copies are only deleted. Mass mentions are not exempt.
 - `/destroy [target]` deletes messages at least 75% similar to another one, keeps one copy and all pinned messages.
+
+## Voice
+- Permissions needed: **Connect** and **Speak**.
+- `!join`, `!leave`, `!play <name|YouTube link>`, `!skip`, `!stop`, `!pause`, `!resume`, `!queue`, `!remove <n>`, `!loop`, `!volume <0-200>`, `!say <text>`, `!voice on|off`.
+- Natural phrases: `vetent vào phòng`, `vetent phát nhạc <name>`, `vetent bỏ qua`, `vetent dừng nhạc`, `vetent ra phòng`, `vetent đọc to <text>`.
+- The bot speaks AI answers (Gemini TTS, uses API quota). It cannot hear members.
+- `davey` is pinned below 0.2: discord.py 2.7.1 plays silence with 0.2.
+- Music uses yt-dlp, which goes against YouTube's Terms of Service, and YouTube often blocks cloud server IPs.
